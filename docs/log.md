@@ -1,5 +1,13 @@
 # Documentation update log
 
+## 2026-11-27 — Joint GNN tuning and outer-training refit
+
+- **Decision**: The GNN is tuned as one configuration for all traits (it is a single multi-trait imputer); no per-trait configurations and no ensembles.
+- **Update**: `train.py` refits by default on all outer-training cells for the selected number of epochs, from the same initialization (`--refit_outer_train`). It also has `--weight_decay` and `--selection_only` and writes `fold_k/training_summary.csv` and `conformal_calibration.csv`. New `tune_gnn.py` runs a parallel Optuna search (TPE, median pruning) on inner-validation loss over five folds of tuning seed 7. Defaults changed to hidden 256, 2 layers, dropout 0.1, lr 9.41e-3, weight decay 0, mask ratio 0.25, visible-loss weight 0.1 (previously 150, 2, 0.4, 1e-3, 0, 0.15, 0.2). See [tuning and refit](methodology/gnn-tuning-and-refit.md), [graph and model](methodology/graph-and-model.md), [training and masking](methodology/training-and-masking.md) and the README.
+- **Validation**: Unit tests for the refit defaults, the learning-rate schedule and the search space. Tuning run: 65 trials (46 complete, 19 pruned); best mean inner-validation loss 0.2153 against 0.2285 for the previous defaults. This is a validation-loss selection only.
+- **Open**: The benchmark has not been rerun with the tuned configuration and refit; earlier GNN results keep the previous defaults. The selection is not fully nested (same limitation as the ML hyperparameters), and conformal coverage of the refitted model is approximate.
+
+
 ## 2026-11-26 — Fixed ML hyperparameters
 
 - **Update**: Added optional YAML parameters by model and trait, bypassing inner CV; the benchmark manifest records the file hash. Selected the most frequent complete sets from available tuning records, with deterministic tie breaking and vote counts in the file. The previous run and manifest were moved to `.soft_del` before starting the new protocol. Selection used the evaluation splits, so resulting estimates are exploratory. See [benchmark protocol](experiments/benchmark-protocol.md) and [ML baselines](updates/ml-baselines.md).

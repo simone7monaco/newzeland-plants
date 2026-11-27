@@ -13,6 +13,7 @@ This bundle records what the paper describes, what the repository currently impl
 - [Study and data](methodology/study-and-data.md): task, data provenance and coverage.
 - [Graph and model](methodology/graph-and-model.md): graph construction, features and architecture.
 - [Training and masking](methodology/training-and-masking.md): objective, splits and transductive inference.
+- [GNN tuning and refit](methodology/gnn-tuning-and-refit.md): joint all-trait hyperparameter selection and retraining on all outer-training cells.
 - [Prediction safeguards](methodology/prediction-safeguards.md): shared bounded inversion, correction counts and stable error calculations.
 - [Experimental protocol](experiments/benchmark-protocol.md): configurations, baselines and execution.
 - [Metrics and aggregation](experiments/metrics-and-aggregation.md): evaluation, scales and summary statistics.

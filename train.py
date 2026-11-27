@@ -98,7 +98,7 @@ def mask_trait_inputs(data: Data, mask: torch.Tensor, trait_feature_keys: list[s
     return masked_data
 
 
-def get_args():
+def get_args(argv=None):
     parser = argparse.ArgumentParser(description='Train the model')
     parser.add_argument('-e', '--epochs', type=int, default=1000, help='Number of epochs to train the model')
     parser.add_argument('--use_env_features', type=str2bool, nargs='?', const=True, default=True, help='Whether to use environmental features')
@@ -126,19 +126,22 @@ def get_args():
     parser.add_argument('--split_strategy', type=str, default='random', choices=['random', 'stable', 'louvain', 'genus', 'clade'], help='Outer CV split strategy')
     parser.add_argument('--seed', type=int, default=42, help='Random seed used for splitting and training')
 
-    parser.add_argument('--lr', type=float, default=0.001, help='Learning rate for the optimizer')
+    parser.add_argument('--lr', type=float, default=0.00941, help='Learning rate for the optimizer')
+    parser.add_argument('--weight_decay', type=float, default=0.0, help='L2 penalty passed to Adam (0 disables)')
+    parser.add_argument('--refit_outer_train', type=str2bool, nargs='?', const=True, default=True, help='After checkpoint selection on the inner validation mask, retrain from the same initialization on all outer-training cells for the selected number of epochs, and evaluate that model')
+    parser.add_argument('--selection_only', type=str2bool, nargs='?', const=True, default=False, help='Stop after checkpoint selection and return the best inner-validation loss (used by tune_gnn.py; no test evaluation)')
     parser.add_argument('--gnn_module', type=str, default='GATv2Conv', help="GNN attention module")#, choices=['GATConv', 'GATv2Conv', 'TransformerConv'])
-    parser.add_argument('--hidden_channels', type=int, default=150, help='Number of hidden channels in the GNN')
+    parser.add_argument('--hidden_channels', type=int, default=256, help='Number of hidden channels in the GNN')
     parser.add_argument('--num_layers', type=int, default=2, help='Number of GNN layers')
-    parser.add_argument('--dropout', type=float, default=0.4, help='Dropout rate for the GNN')
+    parser.add_argument('--dropout', type=float, default=0.1, help='Dropout rate for the GNN')
     parser.add_argument('--scheduler', type=str, default='cosine', help='Learning rate scheduler type', choices=[None, 'plateau', 'cosine', 'step'])
 
     parser.add_argument('--loss', type=str, default='deterministic', choices=['deterministic', 'dist_normal', 'dist_lognormal'], help='Output distribution type')
-    parser.add_argument('--mask_ratio', type=float, default=0.15, help='Masking ratio for input features at training time')
+    parser.add_argument('--mask_ratio', type=float, default=0.25, help='Masking ratio for input features at training time')
     parser.add_argument('--occlusion_protocol', choices=['paired', 'individual'], default='paired', help='Mask fertile/sterile pairs jointly or reproduce individual-trait occlusion')
     parser.add_argument('--kl_weight', type=float, default=1.0, help='Weight for the KL divergence loss term')
     parser.add_argument('--smoothness_weight', type=float, default=0.0, help='Weight for the graph smoothness loss')
-    parser.add_argument('--visible_loss_weight', type=float, default=0.2, help='Weight for the reconstruction loss on visible (non-masked) entries')
+    parser.add_argument('--visible_loss_weight', type=float, default=0.1, help='Weight for the reconstruction loss on visible (non-masked) entries')
     parser.add_argument('--validation_mask_ratio', type=float, default=0.15, help='Fraction of observed outer-training cells held out for checkpoint selection')
     parser.add_argument('--enforce_bounds_order', type=str2bool, nargs='?', const=True, default=True, help='Project reversed original-scale (min, max) predictions onto min <= max (midpoint) before calibration, metrics and saved outputs')
     parser.add_argument('--order_penalty_weight', type=float, default=0.0, help='Weight of the soft hinge penalty relu(min - max) on original-scale predictions, divided by the training IQR of each trait (independent head only; 0 disables)')
@@ -159,7 +162,7 @@ def get_args():
     parser.add_argument('--use_wb', type=str2bool, default=False, nargs='?', const=True, help='Use Weights & Biases for logging')
     parser.add_argument('--run_optuna', action='store_true', help='Run an Optuna sweep from a sweep YAML file')
     parser.add_argument('--optuna_sweep', type=str, default=None, help='Path to Optuna sweep YAML file (grid format)')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     resolve_component_flags(args)
     return args
 
@@ -187,7 +190,167 @@ def drop_family_features(data: Data, prefix: str = 'Family_') -> Data:
     return data
 
 
-def main(args, tester: Tester, trial: optuna.trial.Trial | None = None) -> float:
+def make_norm_transform(args) -> NormalizeFeatures:
+    return NormalizeFeatures(
+        trait_norm_mean=args.trait_norm_mean,
+        trait_norm_std=args.trait_norm_std,
+        trait_norm_min=args.trait_norm_min,
+        trait_norm_max=args.trait_norm_max,
+        trait_norm_range=args.trait_norm_range,
+        shared_bounds=args.shared_bounds_normalization or args.bounds_parameterization != 'independent',
+    )
+
+
+def fit_normalization(args, raw_data: Data, fit_data: Data, trait_names) -> tuple[NormalizeFeatures, Data, torch.Tensor | None]:
+    """Fit trait/feature scaling on ``fit_data`` and transform the complete graph.
+
+    Returns the fitted transform, the normalized full graph (range inputs
+    dropped unless requested) and the order-penalty scale, if any.
+    """
+    fit_counts = (~fit_data.traits_nanmask).sum(dim=0)
+    if (fit_counts < MIN_FIT_OBSERVATIONS).any():
+        sparse = {trait_names[i]: int(fit_counts[i]) for i in torch.where(fit_counts < MIN_FIT_OBSERVATIONS)[0].tolist()}
+        raise ValueError(f'Too few observations left to fit normalization (min {MIN_FIT_OBSERVATIONS}): {sparse}')
+    norm_transform = make_norm_transform(args)
+    norm_transform.fit(fit_data)
+    data = norm_transform(raw_data.clone())
+    if not args.keep_range_features and 'species_x_range' in data:
+        data.pop('species_x_range')
+
+    order_penalty_scale = None
+    if args.order_penalty_weight > 0:
+        if args.trait_representation != 'min_max_range' or args.bounds_parameterization != 'independent':
+            raise ValueError('--order_penalty_weight applies only to the independent min/max head.')
+        # Per-trait IQR of observed fitting maxima, in original units.
+        observed_max = fit_data.species_x_max.masked_fill(fit_data.traits_nanmask, float('nan')).numpy()
+        q75, q25 = np.nanpercentile(observed_max, 75, axis=0), np.nanpercentile(observed_max, 25, axis=0)
+        order_penalty_scale = torch.tensor(np.where(q75 - q25 > 0, q75 - q25, 1.0), dtype=torch.float32, device=device)
+    return norm_transform, data, order_penalty_scale
+
+
+def make_optimizer_and_scheduler(args, model):
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    if args.scheduler == 'plateau':
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=5)
+    elif args.scheduler == 'step':
+        scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=50, gamma=0.5)
+    elif args.scheduler == 'cosine':
+        # T_max is the configured epoch limit also for the refit, so that its
+        # first n epochs follow exactly the learning-rate schedule of selection.
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
+    else:
+        scheduler = None
+    return optimizer, scheduler
+
+
+def make_loss(args):
+    if args.trait_representation == 'min_max_range':
+        if args.loss != 'deterministic':
+            print('Warning: distribution losses apply only to mean/std; using deterministic min/max/range loss.\n')
+        return MultiTargetDeterministicLoss(per_trait_reduction=args.per_trait_loss)
+    if args.loss == 'deterministic':
+        if args.kl_weight != 0.0:
+            print("Warning: KL weight is ignored when using deterministic loss.\n")
+        return DeterministicLoss(per_trait_reduction=args.per_trait_loss)
+    return MixedNLLLoss(distribution=args.loss.split('_')[1], kl_weight=args.kl_weight,
+                        per_trait_reduction=args.per_trait_loss)
+
+
+def run_training(args, model, train_data, loss_fn, trait_feature_keys, norm_transform, order_penalty_scale,
+                 n_epochs: int, validation=None, trial=None, desc: str = 'Training') -> dict:
+    """Full-batch masked-reconstruction training.
+
+    ``validation`` is ``(validation_data, validation_mask, validation_targets)``;
+    when given, the state with the lowest inner-validation loss is tracked.
+    Without validation (refit), the state after ``n_epochs`` is returned.
+    """
+    optimizer, scheduler = make_optimizer_and_scheduler(args, model)
+    best = {'loss': float('inf'), 'rmse': float('nan'), 'epoch': -1, 'state': None}
+    for epoch in trange(n_epochs, desc=desc, unit="epoch"):
+        model.train()
+        optimizer.zero_grad()
+
+        predictions = model(train_data)
+        train_targets = tuple(getattr(train_data, key) for key in trait_feature_keys)
+
+        observed_mask = ~train_data.traits_nanmask
+        if model.reconstruction_mask is not None:
+            masked_entries = model.reconstruction_mask  # True where observed traits were masked
+            visible_entries = observed_mask & ~masked_entries  # True where observed traits are still visible
+            # Full loss on masked entries (the primary denoising objective)
+            if args.trait_representation == 'mean_std':
+                loss_masked = loss_fn(*predictions, *train_targets, masked_entries)
+                loss_visible = loss_fn(*predictions, *train_targets, visible_entries)
+            else:
+                loss_masked = loss_fn(predictions, train_targets, masked_entries)
+                loss_visible = loss_fn(predictions, train_targets, visible_entries)
+            # Down-weighted loss on visible entries (dense gradient signal)
+            loss = loss_masked + args.visible_loss_weight * loss_visible
+        else:
+            loss = (
+                loss_fn(*predictions, *train_targets, observed_mask)
+                if args.trait_representation == 'mean_std'
+                else loss_fn(predictions, train_targets, observed_mask)
+            )
+
+        if order_penalty_scale is not None:
+            predicted_min = norm_transform.inverse_tensor('species_x_min', predictions[0])
+            predicted_max = norm_transform.inverse_tensor('species_x_max', predictions[1])
+            order_violation = F.relu(predicted_min - predicted_max) / order_penalty_scale
+            loss = loss + args.order_penalty_weight * order_violation.mean()
+
+        smoothness_prediction = predictions[0] if args.trait_representation == 'mean_std' else torch.cat(predictions, dim=1)
+        gs_loss = graph_smoothness_loss(smoothness_prediction, train_data.species_species_edge_index) * args.smoothness_weight
+        loss += gs_loss
+
+        if torch.isnan(loss):
+            raise ValueError("Loss is NaN. Training stopped.")
+
+        loss.backward()
+        if args.max_grad_norm > 0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
+        optimizer.step()
+        if scheduler is not None:
+            scheduler.step(None) if args.scheduler != 'plateau' else scheduler.step(loss)  # type: ignore
+
+        if args.use_wb:
+            wandb.log({'train_loss': loss.item(), 'graph_smoothness_loss': gs_loss.item(),
+                       'lr': optimizer.param_groups[0]['lr']} | loss_fn.cache, step=epoch)
+
+        if validation is not None and epoch % args.test_logging_step == 0:
+            validation_data, validation_mask, validation_targets = validation
+            model.eval()
+            with torch.no_grad():
+                predictions = model(validation_data)
+                validation_loss = (
+                    loss_fn(*predictions, *validation_targets, validation_mask)
+                    if args.trait_representation == 'mean_std'
+                    else loss_fn(predictions, validation_targets, validation_mask)
+                )
+                validation_rmse = F.mse_loss(
+                    predictions[0][validation_mask], validation_targets[0][validation_mask], reduction='mean'
+                ).sqrt()
+                if validation_loss.item() < best['loss']:
+                    best = {
+                        'loss': validation_loss.item(),
+                        'rmse': validation_rmse.item() if not torch.isnan(validation_rmse) else float('nan'),
+                        'epoch': epoch,
+                        'state': deepcopy(model.state_dict()),
+                    }
+                if args.use_wb:
+                    wandb.log({'validation_loss': validation_loss.item(),
+                               'validation_mean_rmse': validation_rmse.item()}, step=epoch)
+                if trial is not None:
+                    trial.report(float(validation_loss.item()), epoch)
+                    if trial.should_prune():
+                        raise optuna.TrialPruned()
+    if validation is None:
+        best = {'loss': float('nan'), 'rmse': float('nan'), 'epoch': n_epochs - 1,
+                'state': deepcopy(model.state_dict())}
+    return best
+
+
+def main(args, tester: Tester | None, trial: optuna.trial.Trial | None = None) -> float:
     if args.bounds_parameterization != 'independent' and (args.trait_representation != 'min_max_range' or args.keep_range_features):
         raise ValueError('Ordered bounds require min_max_range representation with --keep_range_features false.')
     if args.shared_bounds_normalization and args.trait_representation != 'min_max_range':
@@ -197,17 +360,10 @@ def main(args, tester: Tester, trial: optuna.trial.Trial | None = None) -> float
     else:
         # keep wandb disabled when not requested to avoid clutter
         wandb.init(project='fern-sweep', config=args, mode='disabled')
-    
-    print(f"---------------\nTraining with args: {args}")
 
-    norm_transform = NormalizeFeatures(
-        trait_norm_mean=args.trait_norm_mean,
-        trait_norm_std=args.trait_norm_std,
-        trait_norm_min=args.trait_norm_min,
-        trait_norm_max=args.trait_norm_max,
-        trait_norm_range=args.trait_norm_range,
-        shared_bounds=args.shared_bounds_normalization or args.bounds_parameterization != 'independent',
-    )
+    print(f"---------------\nTraining with args: {args}")
+    seed = args.seed
+
     data_path = Path(f'data/Ferns/')
     trait_file = args.traits_filename or ('../.soft_del/Traits.xlsx' if args.trait_representation == 'mean_std' else 'FernTraits.xlsx')
     dataset = PlantDataset(
@@ -246,26 +402,11 @@ def main(args, tester: Tester, trial: optuna.trial.Trial | None = None) -> float
         raise ValueError('No observed cells are available for the inner validation mask.')
     fit_data = raw_train_data.clone()
     fit_data.traits_nanmask = fit_data.traits_nanmask | validation_mask
-    fit_counts = (~fit_data.traits_nanmask).sum(dim=0)
-    if (fit_counts < MIN_FIT_OBSERVATIONS).any():
-        sparse = {trait_names[i]: int(fit_counts[i]) for i in torch.where(fit_counts < MIN_FIT_OBSERVATIONS)[0].tolist()}
-        raise ValueError(f'Too few observations left to fit normalization after removing validation cells (min {MIN_FIT_OBSERVATIONS}): {sparse}')
-    norm_transform.fit(fit_data)
-    data = norm_transform(raw_data.clone())
+    norm_transform, data, order_penalty_scale = fit_normalization(args, raw_data, fit_data, trait_names)
 
-    order_penalty_scale = None
-    if args.order_penalty_weight > 0:
-        if args.trait_representation != 'min_max_range' or args.bounds_parameterization != 'independent':
-            raise ValueError('--order_penalty_weight applies only to the independent min/max head.')
-        # Per-trait IQR of observed training maxima (validation cells excluded), in original units.
-        observed_max = fit_data.species_x_max.masked_fill(fit_data.traits_nanmask, float('nan')).numpy()
-        q75, q25 = np.nanpercentile(observed_max, 75, axis=0), np.nanpercentile(observed_max, 25, axis=0)
-        order_penalty_scale = torch.tensor(np.where(q75 - q25 > 0, q75 - q25, 1.0), dtype=torch.float32, device=device)
-            
     trait_feature_keys = [f'species_x_{k}' for k in args.trait_representation.split('_')]
     if not args.keep_range_features:
         trait_feature_keys.remove('species_x_range')
-        data.pop('species_x_range')
 
     model = TraitsPredictor(in_traits=len(trait_names), in_gen=data.species_x_gen.size(1), in_phylo=data.species_x_phylo.size(1),  # type: ignore
                             in_space=data.spatial_global_data.size(1), out_channels=len(trait_names),  # type: ignore
@@ -276,230 +417,95 @@ def main(args, tester: Tester, trial: optuna.trial.Trial | None = None) -> float
                             bounds_parameterization=args.bounds_parameterization,
                             use_phylo_embeddings=args.use_phylo_embeddings,
                             use_phylo_edges=args.use_phylo_edges)
+    model = model.to(device)
+    # The refit restarts from exactly this initialization.
+    initial_state = deepcopy(model.state_dict())
 
     train_data, _ = data_split(data, k=args.k, seed=seed, split_strategy=args.split_strategy)
-
-
     validation_targets = tuple(getattr(train_data, key).clone() for key in trait_feature_keys)
     train_data = mask_trait_inputs(train_data, validation_mask, trait_feature_keys)
     validation_data = train_data.clone()
 
-    model = model.to(device)
     train_data = train_data.to(device)
     validation_data = validation_data.to(device)
     validation_mask = validation_mask.to(device)
     validation_targets = tuple(target.to(device) for target in validation_targets)
+    loss_fn = make_loss(args)
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
-    if args.scheduler == 'plateau':
-        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=5)
-    elif args.scheduler == 'step':
-        scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=50, gamma=0.5)
-    elif args.scheduler == 'cosine':
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
-    else:
-        scheduler = None
-
-    if args.trait_representation == 'min_max_range':
-        if args.loss != 'deterministic':
-            print('Warning: distribution losses apply only to mean/std; using deterministic min/max/range loss.\n')
-        loss_fn = MultiTargetDeterministicLoss(per_trait_reduction=args.per_trait_loss)
-    elif args.loss == 'deterministic':
-        loss_fn = DeterministicLoss(per_trait_reduction=args.per_trait_loss)
-        if args.kl_weight != 0.0:
-            print("Warning: KL weight is ignored when using deterministic loss.\n")
-    else:
-        loss_fn = MixedNLLLoss(distribution=args.loss.split('_')[1], 
-                               kl_weight=args.kl_weight,
-                               per_trait_reduction=args.per_trait_loss)
-    
-    best_validation_loss = float('inf')
-    best_validation_rmse = float('nan')
-    best_validation_correlation = float('nan')
-    best_model = None
-    best_epoch = 0
-
+    fold_dir = args.output_dir / f'fold_{args.k}'
+    calibration_file = fold_dir / 'conformal_calibration.csv'
+    selection = None
     if args.load_checkpoint is not None:
         checkpoint_path = resolve_checkpoint_path(args.load_checkpoint, args.output_dir, args.k)
         print(f"Loading checkpoint from {checkpoint_path}")
         checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
         if isinstance(checkpoint, dict) and 'state_dict' in checkpoint:
             state_dict = checkpoint['state_dict']
-        elif isinstance(checkpoint, dict) and any(key.startswith('model.') or key.startswith('module.') for key in checkpoint):
-            state_dict = checkpoint
         else:
             state_dict = checkpoint
         model.load_state_dict(state_dict, strict=False)
         print("Checkpoint loaded; skipping training and proceeding to evaluation.")
     else:
-        for epoch in trange(args.epochs, desc="Training", unit="epoch"):
-            model.train()
-            optimizer.zero_grad()
-            
-            predictions = model(train_data)
-            train_targets = tuple(getattr(train_data, key) for key in trait_feature_keys)
-
-            observed_mask = ~train_data.traits_nanmask
-            if model.reconstruction_mask is not None:
-                masked_entries = model.reconstruction_mask  # True where observed traits were masked
-                visible_entries = observed_mask & ~masked_entries  # True where observed traits are still visible
-                # Full loss on masked entries (the primary denoising objective)
-                if args.trait_representation == 'mean_std':
-                    loss_masked = loss_fn(*predictions, *train_targets, masked_entries)
-                    loss_visible = loss_fn(*predictions, *train_targets, visible_entries)
-                else:
-                    loss_masked = loss_fn(predictions, train_targets, masked_entries)
-                    loss_visible = loss_fn(predictions, train_targets, visible_entries)
-                # Down-weighted loss on visible entries (dense gradient signal)
-                loss = loss_masked + args.visible_loss_weight * loss_visible
-            else:
-                loss = (
-                    loss_fn(*predictions, *train_targets, observed_mask)
-                    if args.trait_representation == 'mean_std'
-                    else loss_fn(predictions, train_targets, observed_mask)
-                )
-
-            if order_penalty_scale is not None:
-                predicted_min = norm_transform.inverse_tensor('species_x_min', predictions[0])
-                predicted_max = norm_transform.inverse_tensor('species_x_max', predictions[1])
-                order_violation = F.relu(predicted_min - predicted_max) / order_penalty_scale
-                loss = loss + args.order_penalty_weight * order_violation.mean()
-
-            # add graph smothness loss
-            smoothness_prediction = predictions[0] if args.trait_representation == 'mean_std' else torch.cat(predictions, dim=1)
-            gs_loss = graph_smoothness_loss(smoothness_prediction, train_data.species_species_edge_index) * args.smoothness_weight
-            loss += gs_loss
-            
-            if torch.isnan(loss):
-                raise ValueError("Loss is NaN. Training stopped.")
-
-            loss.backward()
-
-            if args.max_grad_norm > 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
-
-            optimizer.step()
-            if scheduler is not None:
-                scheduler.step(None) if args.scheduler != 'plateau' else scheduler.step(loss)  # type: ignore
-
-            log_dict = {
-                'train_loss': loss.item(), 
-                'graph_smoothness_loss': gs_loss.item(),
-                'lr': optimizer.param_groups[0]['lr'],
-                } | loss_fn.cache
-            if args.use_wb:
-                wandb.log(log_dict, step=epoch)
-            
-            if epoch % args.test_logging_step == 0:
-                model.eval()
-                with torch.no_grad():
-                    predictions = model(validation_data)
-                    validation_loss = (
-                        loss_fn(*predictions, *validation_targets, validation_mask)
-                        if args.trait_representation == 'mean_std'
-                        else loss_fn(predictions, validation_targets, validation_mask)
-                    )
-
-                    primary_prediction, primary_target = predictions[0], validation_targets[0]
-                    validation_rmse = F.mse_loss(
-                        primary_prediction[validation_mask], primary_target[validation_mask], reduction='mean'
-                    ).sqrt()
-                    correlation_target = primary_target.clone()
-                    correlation_target[~validation_mask] = float('nan')
-                    # correlation = compute_correlation(primary_prediction, correlation_target)
-
-                    if validation_loss.item() < best_validation_loss:
-                        best_validation_loss = validation_loss.item()
-                        best_validation_rmse = validation_rmse.item() if not torch.isnan(validation_rmse) else float('nan')
-                        # best_validation_correlation = float(correlation)
-                        best_epoch = epoch
-                        best_model = deepcopy(model.state_dict())
-                    
-                    log_dict = {
-                        'validation_loss': validation_loss.item(),
-                        'validation_mean_rmse': validation_rmse.item() if not torch.isnan(validation_rmse) else float('nan'),
-                        # 'validation_correlation': float(correlation),
-                        'lr': optimizer.param_groups[0]['lr'],
-                    } | loss_fn.cache
-                    if args.use_wb:
-                        wandb.log(log_dict, step=epoch)
-
-                    # Report objective metric to Optuna when running under a trial
-                    if trial is not None:
-                        try:
-                            trial.report(float(validation_rmse.item()), epoch)
-                            if trial.should_prune():
-                                raise optuna.TrialPruned()
-                        except Exception:
-                            # ignore reporting errors for compatibility with non-pruning samplers
-                            pass
-
-        args.output_dir.mkdir(exist_ok=True, parents=True)        
-        if args.save_model:
-            torch.save(best_model, args.output_dir / f'best_model_{args.k}.pth')
-        
-        # Print final metrics at best epoch
-        print(f"\nBest validation loss: {best_validation_loss:.4f} at epoch {best_epoch}")
-        print(f"\t Mean RMSE: {best_validation_rmse:.4f}")
-        print(f"\t Correlation: {best_validation_correlation:.4f}")
-
+        selection = run_training(args, model, train_data, loss_fn, trait_feature_keys, norm_transform,
+                                 order_penalty_scale, n_epochs=args.epochs,
+                                 validation=(validation_data, validation_mask, validation_targets),
+                                 trial=trial, desc='Selection')
+        print(f"\nBest validation loss: {selection['loss']:.4f} at epoch {selection['epoch']}")
+        print(f"\t Mean RMSE (first output, normalized): {selection['rmse']:.4f}")
         if args.use_wb:
-            wandb.log({'best_validation_loss': best_validation_loss}, step=best_epoch)
+            wandb.log({'best_validation_loss': selection['loss']}, step=selection['epoch'])
+        if selection['state'] is None:
+            raise ValueError('No checkpoint was selected on the inner validation mask.')
+        model.load_state_dict(selection['state'])
 
-        # ensure best model is loaded for final evaluation
-        if best_model is not None:
-            model.load_state_dict(best_model)
+    if args.selection_only:
+        if args.use_wb:
+            wandb.finish()
+        if selection is None:
+            raise ValueError('--selection_only requires training (not --load_checkpoint).')
+        return float(selection['loss'])
 
-    if args.load_checkpoint is not None:
-        print(f"Loaded checkpoint metrics unavailable; proceeding directly to full evaluation.")
-
-    model.eval()
-    with torch.no_grad():
-        calibration_predictions = model(validation_data)
-    calibration_truth_data = validation_data.clone().cpu()
-    calibration_truth_data.traits_nanmask = calibration_truth_data.traits_nanmask & ~validation_mask.cpu()
-    for trait_feature_key, target in zip(trait_feature_keys, validation_targets, strict=True):
-        setattr(calibration_truth_data, trait_feature_key, target.cpu())
-
-    calibration_data = validation_data.clone().cpu()
-    if args.trait_representation == 'mean_std':
-        calibration_data.species_x_mean = calibration_predictions[0].cpu()
-        calibration_data.species_x_std = calibration_predictions[1].cpu()
-        calibration_unnormalized = norm_transform.inverse(
-            calibration_data, warn=False, bounded=True, stage='calibration', trait_names=trait_names,
-            evaluation_mask=validation_mask.detach().cpu().numpy(),
-        )
-        calibration_truth = norm_transform.inverse(calibration_truth_data, warn=False).species_x_mean
-        conformal_calibration = fit_conformal_residual_bounds(
-            calibration_unnormalized.species_x_mean,
-            calibration_unnormalized.species_x_std,
-            calibration_truth,
-            validation_mask.cpu(),
-            trait_names,
-        )
+    fold_dir.mkdir(parents=True, exist_ok=True)
+    if args.load_checkpoint is not None and args.refit_outer_train:
+        # A refitted model has seen the validation cells: its conformal bounds must
+        # come from the selection model, saved when the checkpoint was trained.
+        if not calibration_file.is_file():
+            raise FileNotFoundError(
+                f'{calibration_file} is required to evaluate a refitted checkpoint; '
+                'retrain, or pass --refit_outer_train false for a selection-only checkpoint.')
+        conformal_calibration = pd.read_csv(calibration_file)
+        calibration_diagnostics = []
     else:
-        calibration_data.species_x_min = calibration_predictions[0].cpu()
-        calibration_data.species_x_max = calibration_predictions[1].cpu()
-        if args.keep_range_features:
-            calibration_data.species_x_range = calibration_predictions[2].cpu()
-        calibration_unnormalized = norm_transform.inverse(
-            calibration_data, warn=False, bounded=True, stage='calibration', trait_names=trait_names,
-            evaluation_mask=validation_mask.detach().cpu().numpy(),
-        )
-        if args.enforce_bounds_order:
-            calibration_unnormalized.species_x_min, calibration_unnormalized.species_x_max, _ = project_ordered_bounds(
-                calibration_unnormalized.species_x_min, calibration_unnormalized.species_x_max)
-        calibration_truth = norm_transform.inverse(calibration_truth_data, warn=False)
-        conformal_calibration = fit_conformal_residual_bounds_minmax(
-            calibration_unnormalized.species_x_min,
-            calibration_unnormalized.species_x_max,
-            calibration_unnormalized.species_x_range if args.keep_range_features else None,
-            calibration_truth.species_x_min,
-            calibration_truth.species_x_max,
-            calibration_truth.species_x_range if args.keep_range_features else None,
-            validation_mask.cpu(),
-            trait_names,
-        )
+        # Conformal residual bounds and calibration-stage safeguard counts come
+        # from the selected model on the held-out inner-validation cells.
+        conformal_calibration = fit_calibration(args, model, validation_data, validation_mask, validation_targets,
+                                                trait_feature_keys, norm_transform, trait_names)
+        conformal_calibration.to_csv(calibration_file, index=False)
+        calibration_diagnostics = list(norm_transform.prediction_diagnostics)
+
+    if args.refit_outer_train:
+        # Final model: same initialization and schedule, all outer-training cells
+        # (no inner-validation mask), trained for the selected number of epochs.
+        # Normalization is refitted on all outer-training observations.
+        norm_transform, data, order_penalty_scale = fit_normalization(args, raw_data, raw_train_data, trait_names)
+        norm_transform.prediction_diagnostics.extend(calibration_diagnostics)
+        if args.load_checkpoint is None:
+            refit_epochs = selection['epoch'] + 1
+            refit_train_data, _ = data_split(data, k=args.k, seed=seed, split_strategy=args.split_strategy)
+            model.load_state_dict(initial_state)
+            run_training(args, model, refit_train_data.to(device), loss_fn, trait_feature_keys, norm_transform,
+                         order_penalty_scale, n_epochs=refit_epochs, desc='Refit (outer training)')
+    if selection is not None:
+        pd.DataFrame([{
+            'fold': args.k,
+            'selected_epoch': selection['epoch'],
+            'best_validation_loss': selection['loss'],
+            'validation_cells': int(validation_mask.sum()),
+            'refit_outer_train': bool(args.refit_outer_train),
+            'final_epochs': selection['epoch'] + 1,
+        }]).to_csv(fold_dir / 'training_summary.csv', index=False)
+        if args.save_model:
+            torch.save(model.state_dict(), args.output_dir / f'best_model_{args.k}.pth')
 
     # --- Full evaluation pipeline (Part 1 + Part 2) ---
     gen_col_names = getattr(data, 'genetic_feature_names', None)
@@ -510,9 +516,8 @@ def main(args, tester: Tester, trial: optuna.trial.Trial | None = None) -> float
     print("Launching full evaluation pipeline...")
     model.eval()
 
-    # TODO: check: perché qua (ne mai) uso il test set? 
     tester.test_routine(model, data, norm_transform, trait_names,
-                        save_dir=args.output_dir / f'fold_{args.k}',
+                        save_dir=fold_dir,
                         compute_xai=args.compute_xai,
                         gen_col_names=gen_col_names,
                         env_col_names=env_col_names,
@@ -525,9 +530,60 @@ def main(args, tester: Tester, trial: optuna.trial.Trial | None = None) -> float
                        )
     if args.use_wb:
         wandb.finish()
-    # return main metric for Optuna
-    return float(best_validation_rmse) if 'best_validation_rmse' in locals() else float('nan')
-    
+    return float(selection['loss']) if selection is not None else float('nan')
+
+
+def fit_calibration(args, model, validation_data, validation_mask, validation_targets, trait_feature_keys,
+                    norm_transform, trait_names) -> pd.DataFrame:
+    """Split-conformal residual bounds of the selected model on the inner-validation cells."""
+    model.eval()
+    with torch.no_grad():
+        calibration_predictions = model(validation_data)
+    calibration_truth_data = validation_data.clone().cpu()
+    calibration_truth_data.traits_nanmask = calibration_truth_data.traits_nanmask & ~validation_mask.cpu()
+    for trait_feature_key, target in zip(trait_feature_keys, validation_targets, strict=True):
+        setattr(calibration_truth_data, trait_feature_key, target.cpu())
+
+    calibration_data = validation_data.clone().cpu()
+    evaluation_mask = validation_mask.detach().cpu().numpy()
+    if args.trait_representation == 'mean_std':
+        calibration_data.species_x_mean = calibration_predictions[0].cpu()
+        calibration_data.species_x_std = calibration_predictions[1].cpu()
+        calibration_unnormalized = norm_transform.inverse(
+            calibration_data, warn=False, bounded=True, stage='calibration', trait_names=trait_names,
+            evaluation_mask=evaluation_mask,
+        )
+        calibration_truth = norm_transform.inverse(calibration_truth_data, warn=False).species_x_mean
+        return fit_conformal_residual_bounds(
+            calibration_unnormalized.species_x_mean,
+            calibration_unnormalized.species_x_std,
+            calibration_truth,
+            validation_mask.cpu(),
+            trait_names,
+        )
+    calibration_data.species_x_min = calibration_predictions[0].cpu()
+    calibration_data.species_x_max = calibration_predictions[1].cpu()
+    if args.keep_range_features:
+        calibration_data.species_x_range = calibration_predictions[2].cpu()
+    calibration_unnormalized = norm_transform.inverse(
+        calibration_data, warn=False, bounded=True, stage='calibration', trait_names=trait_names,
+        evaluation_mask=evaluation_mask,
+    )
+    if args.enforce_bounds_order:
+        calibration_unnormalized.species_x_min, calibration_unnormalized.species_x_max, _ = project_ordered_bounds(
+            calibration_unnormalized.species_x_min, calibration_unnormalized.species_x_max)
+    calibration_truth = norm_transform.inverse(calibration_truth_data, warn=False)
+    return fit_conformal_residual_bounds_minmax(
+        calibration_unnormalized.species_x_min,
+        calibration_unnormalized.species_x_max,
+        calibration_unnormalized.species_x_range if args.keep_range_features else None,
+        calibration_truth.species_x_min,
+        calibration_truth.species_x_max,
+        calibration_truth.species_x_range if args.keep_range_features else None,
+        validation_mask.cpu(),
+        trait_names,
+    )
+
 
 if __name__ == "__main__":
     args = get_args()
