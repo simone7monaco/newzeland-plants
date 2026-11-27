@@ -178,8 +178,10 @@ def main() -> None:
         run_worker(args)
         return
     study = create_study(args)
-    if not study.trials:
-        # Score the configuration in use, as a reference for the tuned one.
+    alive = (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.WAITING, optuna.trial.TrialState.RUNNING)
+    if not any(t.params == CURRENT_DEFAULTS and t.state in alive for t in study.trials):
+        # Score the configuration in use, as a reference for the tuned one
+        # (again after a resume if its earlier attempt failed or was interrupted).
         study.enqueue_trial(CURRENT_DEFAULTS)
     with open(args.output_dir / 'tuning_args.json', 'w') as handle:
         json.dump({k: str(v) for k, v in vars(args).items()}, handle, indent=2)
