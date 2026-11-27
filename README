@@ -60,7 +60,13 @@ For example, specify a seed, output directory and split strategy as follows:
 micromamba run -n r-baselines bash -c 'export LD_LIBRARY_PATH="$CONDA_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; exec uv run --frozen python train.py --seed 42 --split_strategy random --k -1 --output_dir results/seed_42'
 ```
 
-Use `--k 0` through `--k 4` to run one fold; `--k -1` runs all folds sequentially. Important options include `--use_env_features`, `--use_phylo_features`, `--occlusion_protocol` (`paired` or `individual`), `--split_strategy` (`random`, `stable`, `louvain`, `genus` or `clade`), `--epochs` and `--compute_xai`. Run `uv run --frozen python train.py --help` for the complete option list. Training writes fold-level metrics, predictions and model artifacts to the selected output directory.
+Use `--k 0` through `--k 4` to run one fold; `--k -1` runs all folds sequentially. Important options include `--use_env_features`, `--use_phylo_features`, `--occlusion_protocol` (`paired` or `individual`), `--split_strategy` (`random`, `stable`, `louvain`, `genus` or `clade`), `--epochs` and `--compute_xai`. By default each fold selects the epoch on a 15% inner-validation mask and then retrains on all outer-training cells for that many epochs (`--refit_outer_train false` disables the refit); `--weight_decay` sets the Adam L2 penalty. The architecture defaults come from joint tuning:
+
+```sh
+micromamba run -n r-baselines bash -c 'export LD_LIBRARY_PATH="$CONDA_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; exec .venv/bin/python tune_gnn.py --output-dir results/gnn_tuning_gpu --n-trials 60 --workers 3 --threads 2 --seed 7'
+```
+
+`tune_gnn.py` selects one configuration for all traits on inner-validation loss only and writes `study.db`, `trials.csv` and `best_params.yaml` (see `docs/methodology/gnn-tuning-and-refit.md`). Run `uv run --frozen python train.py --help` for the complete option list. Training writes fold-level metrics, predictions and model artifacts to the selected output directory.
 
 ## Repeated benchmark
 
