@@ -23,7 +23,7 @@ Raw positive or negative infinity raises `FloatingPointError` **before clipping*
 
 ## Correction log
 
-Every successful GNN or ML fold writes `prediction_safeguards.csv` beside its predictions. Rows identify `fold`, `stage`, `trait` and `variable`. GNN rows distinguish `calibration` and `test`; ML rows have `test`. The file includes rows with zero corrections. R/statistical baselines do not use this transformed-output policy and do not write this log; their ordering corrections remain in `bounds_order.csv`.
+Every successful GNN or ML fold writes `prediction_safeguards.csv` beside its predictions. Rows identify `fold`, `stage`, `trait` and `variable`. GNN rows distinguish `calibration` and `test`; XAI-enabled min/max models using location missingness indicators additionally log `missingness_reference` and `missingness_flags_off` for the [sensitivity intervention](../experiments/location-missingness-sensitivity.md). Keep these diagnostic stages separate when aggregating test corrections. ML rows have `test`. The file includes rows with zero corrections. R/statistical baselines do not use this transformed-output policy and do not write this log; their ordering corrections remain in `bounds_order.csv`.
 
 | Column | Meaning |
 |---|---|
@@ -35,6 +35,10 @@ Every successful GNN or ML fold writes `prediction_safeguards.csv` beside its pr
 | `n_corrected` | Distinct predictions receiving any of these corrections |
 
 Every count also has an `n_eval_*` counterpart, restricted to the supplied test-scoring or calibration mask. Compare these restricted counts across methods: ML models also predict originally missing targets, whereas GNN leave-one-group-out exports retain NaN for unobserved cells. Individual correction counts overlap; `n_corrected` counts their union. Counts precede min/max midpoint projection, which has its own log. Correction counts document numerical interventions, not predictive reliability.
+
+## Known gap and the evaluation-level cutoff
+
+`bounded_inverse` clips transformed predictions to the training range ± 1 SD and falls back only when the inverse is non-finite; a finite extreme inverse (altitude up to 1e13 m on a clade-blocked fold, 461,500 m for an MLP in the main benchmark) passes. The training and prediction code were not changed, to keep the benchmark manifest valid; instead the analysis notebooks cap predictions at twice the fold's training maximum (`analysis_utils.apply_evaluation_cutoff`, see [analysis conventions](../experiments/analysis-conventions.md)). The saved exports still contain the uncapped values.
 
 ## Error calculations and provenance
 

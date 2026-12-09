@@ -265,6 +265,10 @@ class NormalizeFeatures(BaseTransform):
             self.fit(data, eps)
 
         setattr(data, 'normalized', True)
+        if 'spatial_global_data' in data:
+            # Missing location covariates (outlying islands outside the mainland
+            # layers) are set to the training mean below; keep where they were.
+            data.spatial_global_missing = (~torch.isfinite(data.spatial_global_data)).float()
         for k_norm in self.normalizations:
             if k_norm not in data:
                 continue
@@ -410,10 +414,38 @@ if '__main__' in sys.modules:
 # Also add to torch safe globals (weights-only safe loading)
 torch.serialization.add_safe_globals([NZData])
 
+def phylo_knn_edges_to_remove(G_species, k, keep):
+    """Edges of the complete patristic graph that are not among the k nearest relatives.
+
+    Only species in ``keep`` (the cohort) count as neighbours, so that tree tips
+    removed later do not use up a species' k slots. An edge is kept when either
+    end has the other among its k nearest (ties at the k-th distance included).
+    """
+    keep = set(keep)
+    retained = set()
+    for node in G_species.nodes():
+        if node not in keep:
+            continue
+        distances = sorted(d['weight'] for other, d in G_species[node].items() if other in keep)
+        if not distances:
+            continue
+        cutoff = distances[min(k, len(distances)) - 1]
+        for other, d in G_species[node].items():
+            if other in keep and d['weight'] <= cutoff:
+                retained.add(frozenset((node, other)))
+    return [(u, v) for u, v in G_species.edges() if frozenset((u, v)) not in retained]
+
+
 class PlantDataset(InMemoryDataset):
     def __init__(self, root, transform=None, pre_transform=None, pre_filter=None,
                  trait_representation='min_max_range', traits_filename=None,
-                 invalid_bounds_policy='missing', include_unobserved_species=False):
+                 invalid_bounds_policy='missing', include_unobserved_species=False, phylo_k=None):
+        # phylo_k=None keeps the legacy species graph (all pairs closer than the
+        # median patristic distance); an integer k links each species to its k
+        # nearest relatives (ties at the k-th distance included), symmetrized.
+        if phylo_k is not None and int(phylo_k) < 1:
+            raise ValueError('phylo_k must be a positive integer or None')
+        self.phylo_k = None if phylo_k is None else int(phylo_k)
         self.trait_representation = trait_representation
         self.pivot_feature = 'traits_mean' if self.trait_representation == 'mean_std' else 'traits_min'
         self.traits_filename = traits_filename or ('../.soft_del/Traits.xlsx' if trait_representation == 'mean_std' else 'FernTraits.xlsx')
@@ -717,7 +749,8 @@ class PlantDataset(InMemoryDataset):
 
     def get_processed_file_names(self):
         coverage = 'all' if self.include_unobserved_species else 'observed'
-        return [f'heterodata_{self.trait_representation}_{self.invalid_bounds_policy}_{coverage}_{self.traits_fingerprint}_{self.tree_fingerprint}_v{PROCESSED_DATA_VERSION}.pt']
+        graph = '' if self.phylo_k is None else f'_phyk{self.phylo_k}'
+        return [f'heterodata_{self.trait_representation}_{self.invalid_bounds_policy}_{coverage}_{self.traits_fingerprint}_{self.tree_fingerprint}{graph}_v{PROCESSED_DATA_VERSION}.pt']
 
     @property
     def processed_file_names(self):
@@ -777,12 +810,14 @@ class PlantDataset(InMemoryDataset):
             dist = tree.distance(species1, species2)  # Compute phylogenetic distance
             G_species.add_edge(species1, species2, weight=dist)
 
-        median = np.median([d["weight"] for u, v, d in G_species.edges(data=True)])
-        print(f"Median distance: {median}\n")
-        sym_threshold = median
-
-        # Prune the graph by removing edges with weight > sym_threshold
-        edges_to_remove = [(u, v) for u, v, d in G_species.edges(data=True) if d["weight"] > sym_threshold]
+        if self.phylo_k is None:
+            median = np.median([d["weight"] for u, v, d in G_species.edges(data=True)])
+            print(f"Median distance: {median}\n")
+            # Prune the graph by removing edges with weight > median
+            edges_to_remove = [(u, v) for u, v, d in G_species.edges(data=True) if d["weight"] > median]
+        else:
+            edges_to_remove = phylo_knn_edges_to_remove(G_species, self.phylo_k,
+                                                        keep=getattr(self, self.pivot_feature).index)
         G_species.remove_edges_from(edges_to_remove)
 
         G_species.remove_nodes_from(list(set(G_species.nodes).difference(getattr(self, self.pivot_feature).index)))
@@ -922,6 +957,8 @@ class PlantDataset(InMemoryDataset):
     
     def __getitem__(self, idx):
         data = super().__getitem__(idx)
+        # Needed by data_split(split_strategy='clade'), which reads the tree from the Data object.
+        data.tree_newick = self.tree_newick
         # data.y = data.x_species[:, self.y_index]*~data.x_species_traits_nanmask
         return data
         

@@ -47,6 +47,49 @@ def write_run(model_dir, *, tree_only=False, offset=0.0, scale="original", seed=
         pd.DataFrame(rows).to_csv(fold_dir / au.LONG_FILE, index=False)
 
 
+class SeedConsistencyTests(unittest.TestCase):
+    def test_seeds_are_the_directories_present_and_incomplete_seeds_are_left_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for seed, with_gnn in ((42, True), (43, True), (44, False)):
+                baseline = root / f"runs/seed_{seed}/baselines"
+                write_run(baseline / BASELINE_DIRS[0], seed=seed)
+                if with_gnn:
+                    write_run(root / f"runs/seed_{seed}/gnn/env_phylo/FERN_RUN", seed=seed)
+            self.assertEqual(au.benchmark_seeds(root), [42, 43, 44])
+            with self.assertWarnsRegex(UserWarning, "seed 44 lacks 1 runs"):
+                result = au.load_benchmark_predictions(root)
+            self.assertEqual(sorted(result.seed.unique()), [42, 43])
+            self.assertEqual(result.attrs["excluded_seeds"], {44: ["FERN_RUN"]})
+
+    def test_adding_a_seed_with_all_runs_is_included_and_no_complete_seed_is_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for seed in (42, 43):
+                write_run(root / f"runs/seed_{seed}/baselines" / BASELINE_DIRS[0], seed=seed)
+            self.assertEqual(sorted(au.load_benchmark_predictions(root, include_gnn=False).seed.unique()), [42, 43])
+            write_run(root / "runs/seed_42/baselines" / BASELINE_DIRS[1], seed=42)
+            write_run(root / "runs/seed_43/baselines" / BASELINE_DIRS[0], seed=43)
+            frames = [pd.DataFrame({"seed": [42], "run_dir": ["A"]}), pd.DataFrame({"seed": [43], "run_dir": ["B"]})]
+            with self.assertRaisesRegex(au.AnalysisConsistencyError, "No seed has all"):
+                au.keep_seeds_with_all_runs(frames)
+
+
+class IncompleteRunTests(unittest.TestCase):
+    def test_missing_fold_is_skipped_and_complete_run_is_loaded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            baseline = root / "runs/seed_42/baselines"
+            complete = baseline / BASELINE_DIRS[0]
+            incomplete = baseline / BASELINE_DIRS[2]
+            write_run(complete)
+            write_run(incomplete)
+            (incomplete / "fold_4" / au.LONG_FILE).unlink()
+            with self.assertWarnsRegex(UserWarning, "Skipping incomplete run"):
+                result = au.load_benchmark_predictions(root, include_gnn=False)
+            self.assertEqual(set(result.run_dir), {complete.name})
+
+
 def build_results(root, **overrides):
     seed_dir = root / "runs" / "seed_42"
     coverage = pd.DataFrame({
@@ -135,13 +178,53 @@ class PredictionChecksTests(unittest.TestCase):
                 au.load_benchmark_predictions(root)
 
 
+class EvaluationCutoffTests(unittest.TestCase):
+    def frame(self):
+        rows = []
+        for fold, species in enumerate(["a", "b", "c"]):
+            for trait, var, obs in [("Alt", "max", 100.0 * (fold + 1)), ("Alt", "min", 0.0 if fold else 10.0)]:
+                rows.append(dict(seed=1, run_dir="r", model="m", configuration_id="full", species=species, fold=f"fold_{fold}",
+                                 trait=trait, variable=var, observed=obs, predicted=0.0, evaluated=True, scale="original"))
+        frame = pd.DataFrame(rows)
+        frame.loc[(frame.species == "a") & (frame.variable == "max"), "predicted"] = 1e13
+        return frame
+
+    def test_cap_is_twice_training_maximum_without_own_fold(self):
+        out = au.apply_evaluation_cutoff(self.frame())
+        cell = out[(out.species == "a") & (out.variable == "max")].iloc[0]
+        self.assertEqual(cell.cutoff_value, 600.0)  # 2 x max of folds b (200) and c (300), not own 100
+        self.assertEqual(cell.predicted, 600.0)
+        self.assertEqual(cell.predicted_raw, 1e13)
+        self.assertTrue(cell.cutoff_applied)
+        self.assertEqual(int(out.cutoff_applied.sum()), 1)
+        self.assertTrue((out.loc[~out.cutoff_applied, "predicted"] == 0.0).all())
+
+    def test_summary_lists_capped_outputs(self):
+        summary = au.cutoff_summary(au.apply_evaluation_cutoff(self.frame()))
+        self.assertEqual(summary.n_capped.tolist(), [1])
+
+    def test_degenerate_minimum_scale_uses_pooled_iqr(self):
+        observed = pd.DataFrame({
+            "species": [f"s{i}" for i in range(20)] * 2,
+            "trait": "Alt", "variable": ["min"] * 20 + ["max"] * 20,
+            "observed": [0.0] * 15 + [5.0, 10.0, 10.0, 20.0, 50.0] + [float(300 + 50 * i) for i in range(20)],
+        })
+        scales = au.cohort_scales(observed).set_index("variable")
+        self.assertTrue(scales.loc["min", "degenerate_iqr"])
+        self.assertFalse(scales.loc["max", "degenerate_iqr"])
+        cells = observed.assign(seed=1, model="gnn", configuration_id="full", model_label="gnn", predicted=observed.observed + 10.0, evaluated=True)
+        metrics = au.global_metrics(cells, au.cohort_scales(observed)).set_index("variable")
+        self.assertAlmostEqual(metrics.loc["min", "NRMSE_IQR_robust"], 10.0 / scales.loc["min", "trait_iqr_pooled"])
+        self.assertAlmostEqual(metrics.loc["max", "NRMSE_IQR_robust"], metrics.loc["max", "NRMSE_IQR"])
+
+
 class NotebookTests(unittest.TestCase):
     def test_baseline_notebook_runs_on_synthetic_results(self):
         notebook = json.loads((ROOT / "notebooks/01_benchmark_analysis.ipynb").read_text())
         with tempfile.TemporaryDirectory() as tmp:
             root = build_results(Path(tmp))
             (root / "manifest.json").write_text(json.dumps({
-                "start_seed": 42, "n_seeds": 1, "result_file": "predictions_max_all.parquet",
+                "result_file": "predictions_max_all.parquet",
                 "feature_combinations": [[True, True, "env_phylo"], [True, False, "env_only"],
                                          [False, True, "phylo_only"], [False, False, "no_env_no_phylo"]],
             }))

@@ -24,10 +24,12 @@ class GNN(nn.Module):
             kwargs['dropout'] = dropout
             kwargs['heads'] = kwargs.get('heads', 4)
             kwargs['concat'] = kwargs.get('concat', False) 
-        self.convs = nn.ModuleList([gnn(in_channels, hidden_channels, edge_dim=edge_dim, **kwargs)])
-        for _ in range(num_layers - 2):
-            self.convs.append(gnn(hidden_channels, hidden_channels, edge_dim=edge_dim, **kwargs))
-        self.convs.append(gnn(hidden_channels, out_channels, edge_dim=edge_dim, **kwargs))
+        if num_layers < 1:
+            raise ValueError('num_layers must be at least 1')
+        # num_layers is the number of attention layers (in -> hidden ... -> out).
+        dims = [in_channels] + [hidden_channels] * (num_layers - 1) + [out_channels]
+        self.convs = nn.ModuleList([gnn(d_in, d_out, edge_dim=edge_dim, **kwargs)
+                                    for d_in, d_out in zip(dims[:-1], dims[1:])])
         self.check_oversmoothing = check_oversmoothing
         self.dirichlet_energy = []
 
@@ -67,7 +69,8 @@ class TraitsPredictor(nn.Module):
                  num_layers, dropout=0.3, gnn_module='GATConv', eps=1e-6, mask_ratio=0.15, 
                  mask_strategy='random', use_env_features=True, use_phylo_features=True,
                  trait_feature_keys=('species_x_min', 'species_x_max', 'species_x_range'), occlusion_groups=None,
-                 bounds_parameterization='independent', use_phylo_embeddings=None, use_phylo_edges=None):
+                 bounds_parameterization='independent', use_phylo_embeddings=None, use_phylo_edges=None,
+                 species_residual=True, env_aggregation='mean_std', location_missing_indicators=True):
         super(TraitsPredictor, self).__init__()
 
         gnn = getattr(pyg_nn, gnn_module)
@@ -92,10 +95,21 @@ class TraitsPredictor(nn.Module):
 
         if use_env_features:
             pos_embedding_dim = 4 # sin-cos embeddings for latitude and longitude
-            self.space_gnn = GNN(in_space+pos_embedding_dim, hidden_channels, hidden_channels, num_layers=num_layers, gnn=gnn, dropout=dropout)
+            # One indicator per covariate marks values missing before mean-filling.
+            self.location_missing_indicators = location_missing_indicators
+            self.space_gnn = GNN(in_space * (2 if location_missing_indicators else 1) + pos_embedding_dim, hidden_channels, hidden_channels, num_layers=num_layers, gnn=gnn, dropout=dropout)
             
             # Species-side: considering using only non-target  inputs at that stage
             self.bipartite_conv = pyg_nn.GATConv((hidden_channels, in_gen + effective_phylo), hidden_channels, edge_dim=1, add_self_loops=False)
+            if env_aggregation not in {'attention', 'mean_std'}:
+                raise ValueError(f'Unknown env_aggregation: {env_aggregation}')
+            if env_aggregation == 'mean_std':
+                # Spread of the occupied locations and their number, besides the
+                # attention mean: the information the ML baselines summarize as
+                # per-covariate mean, SD and number of occupied clusters.
+                self.env_spread_linear = nn.Linear(hidden_channels, hidden_channels)
+                self.env_combine = nn.Linear(2 * hidden_channels + 1, hidden_channels)
+        self.env_aggregation = env_aggregation
 
         # Trait values, visibility mask, genetic features, and phylogenetic features.
         self.species_linear = nn.Linear((len(self.trait_feature_keys) + 1) * in_traits + in_gen + effective_phylo, hidden_channels)
@@ -109,6 +123,10 @@ class TraitsPredictor(nn.Module):
             dropout=dropout,
             check_oversmoothing=self.use_phylo_edges,
         )
+        # Skip connection around the species graph network, so that the species'
+        # own inputs (traits, environment message, embedding) are not averaged away.
+        self.species_residual = species_residual
+        self.species_skip = nn.Linear(species_gnn_in, hidden_channels) if species_residual else None
         
         self.fc = nn.Linear(hidden_channels, len(self.trait_feature_keys) * out_channels)
         # Targets are centered by fold-specific normalization, so a zero output
@@ -142,6 +160,21 @@ class TraitsPredictor(nn.Module):
         edge_attr = torch.zeros(edge_shape, dtype=data.species_species_edge_attr.dtype,
                                device=data.species_species_edge_attr.device)
         return edge_index, edge_attr
+
+    def environment_spread(self, space_embeddings, attention_mean, data):
+        """[attention mean, SD over occupied locations, log(1 + number of locations)] -> hidden."""
+        source, target = data.spatial_species_edge_index
+        n_species = attention_mean.size(0)
+        projected = self.env_spread_linear(space_embeddings)[source]
+        count = torch.zeros(n_species, device=projected.device).index_add_(
+            0, target, torch.ones_like(target, dtype=projected.dtype))
+        total = torch.zeros(n_species, projected.size(1), device=projected.device)
+        mean = total.index_add(0, target, projected) / count.clamp(min=1).unsqueeze(1)
+        square = total.index_add(0, target, (projected - mean[target]).pow(2))
+        spread = (square / count.clamp(min=1).unsqueeze(1) + self.eps).sqrt()
+        spread = spread * (count > 1).unsqueeze(1)
+        combined = torch.cat([attention_mean, spread, torch.log1p(count).unsqueeze(1)], dim=1)
+        return self.env_combine(combined).relu()
 
     def compute_reconstruction_mask(self, species_traits, observed_mask):
         reconstruction_mask = None
@@ -208,7 +241,11 @@ class TraitsPredictor(nn.Module):
         species_input = self.species_linear(species_input).relu()
         
         if self.use_env_features:
-            space_input = torch.cat([data.spatial_x, data.spatial_global_data], dim=1)
+            space_parts = [data.spatial_x, data.spatial_global_data]
+            if self.location_missing_indicators:
+                missing = getattr(data, 'spatial_global_missing', None)
+                space_parts.append(missing if missing is not None else torch.zeros_like(data.spatial_global_data))
+            space_input = torch.cat(space_parts, dim=1)
             space_embeddings = self.space_gnn(space_input, data.spatial_spatial_edge_index,
                                             edge_attr=data.spatial_spatial_edge_attr,
                                             return_attention_weights=return_attention_weights)
@@ -226,7 +263,8 @@ class TraitsPredictor(nn.Module):
                 space_to_species, bip_attention_weights = space_to_species
                 self.bip_attention_weights = bip_attention_weights
             space_to_species = space_to_species.relu()
-            # space_to_species = torch.zeros_like(space_to_species)
+            if self.env_aggregation == 'mean_std':
+                space_to_species = self.environment_spread(space_embeddings, space_to_species, data)
 
             species_input = torch.cat([space_to_species, species_input], dim=1)
 
@@ -237,6 +275,8 @@ class TraitsPredictor(nn.Module):
         if return_attention_weights:
             species_embeddings, species_attention_weights = species_embeddings
             self.species_attention_weights = species_attention_weights
+        if self.species_skip is not None:
+            species_embeddings = species_embeddings + self.species_skip(species_input)
         species_embeddings = species_embeddings.relu()
 
         predictions = self.fc(species_embeddings).chunk(len(self.trait_feature_keys), dim=-1)

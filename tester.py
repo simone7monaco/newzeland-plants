@@ -17,6 +17,8 @@ Part 2 — XAI via Integrated Gradients (Captum)
     Spatial-side IG  -> importance of every environmental / positional
                         feature, disaggregated per test species through
                         the bipartite occurrence edges.
+    Missingness sensitivity -> paired predictions with location missingness
+                        flags disabled, keeping values and graphs fixed.
 
 All results are printed, saved to CSV, and plotted to PNG.
 """
@@ -35,7 +37,7 @@ from scipy import stats as sp_stats
 import warnings
 from torch_geometric.data import Batch
 
-from analysis_utils import AnalysisConsistencyError
+from analysis_utils import AnalysisConsistencyError, BOUND_ORDER
 
 import matplotlib
 matplotlib.use("Agg")
@@ -138,6 +140,69 @@ def leave_one_trait_out(model, data, test_indices, device):
             'pred_max': pred_max_out, 'pred_range': pred_range_out,
             'eval_mask': eval_mask,
         }
+
+
+@torch.no_grad()
+def location_missingness_sensitivity(model, data, test_indices, trait_names,
+                                    norm_transform, original_truth, device,
+                                    enforce_bounds_order=True, reference=None):
+    """Paired held-out predictions with all location missingness flags disabled.
+
+    Values, graphs and grouped target masks stay fixed. Returns evaluated cells
+    only, on the original scale after the usual bounded inverse and projection.
+    This is an inference intervention, not IG or a retrained ablation.
+    """
+    if not model.use_env_features or not getattr(model, 'location_missing_indicators', False):
+        return None
+    if hasattr(data, 'species_x_mean'):
+        return None  # The current analysis is defined for min/max outputs.
+    flags = getattr(data, 'spatial_global_missing', None)
+    if flags is None or flags.shape != data.spatial_global_data.shape:
+        raise AnalysisConsistencyError('Missing or incompatible location missingness indicators.')
+    if not torch.all((flags == 0) | (flags == 1)):
+        raise AnalysisConsistencyError('Location missingness indicators must be binary.')
+    if original_truth is None:
+        raise AnalysisConsistencyError('Missingness sensitivity requires original-scale recorded targets.')
+    reference = reference if reference is not None else leave_one_trait_out(model, data, test_indices, device)
+    intervention = data.clone()
+    intervention.spatial_global_missing = torch.zeros_like(flags)
+    disabled = leave_one_trait_out(model, intervention, test_indices, device)
+    mask = reference['eval_mask'].cpu()
+    if not torch.equal(mask, disabled['eval_mask'].cpu()):
+        raise AnalysisConsistencyError('Missingness intervention changed evaluated cells.')
+    predictions = {}
+    for label, result in [('reference', reference), ('flags_off', disabled)]:
+        inverse_data = data.clone().cpu()
+        for bound in BOUND_ORDER:
+            setattr(inverse_data, f'species_x_{bound}', result[f'pred_{bound}'].cpu())
+        inverse_data = norm_transform.inverse(
+            inverse_data, warn=False, bounded=True, stage=f'missingness_{label}',
+            trait_names=trait_names, evaluation_mask=mask.numpy())
+        minimum, maximum = inverse_data.species_x_min, inverse_data.species_x_max
+        if enforce_bounds_order:
+            minimum, maximum, _ = project_ordered_bounds(minimum, maximum)
+        predictions[label] = {'min': minimum.double(), 'max': maximum.double()}
+    # Direct occupancy exposure is descriptive: graph propagation can also affect
+    # species that have no direct edge to a location with missing covariates.
+    source, target = data.spatial_species_edge_index.cpu()
+    exposed = torch.zeros(data.species_num_nodes, dtype=torch.long)
+    exposed.index_add_(0, target, flags.cpu().bool().any(dim=1)[source].long())
+    indices = test_indices.cpu()
+    rows = []
+    for bound in BOUND_ORDER:
+        truth = original_truth[bound].detach().cpu()[indices].double()
+        ref, off = predictions['reference'][bound], predictions['flags_off'][bound]
+        if not all(torch.isfinite(values[mask]).all() for values in (truth, ref, off)):
+            raise AnalysisConsistencyError('Non-finite evaluated missingness sensitivity values.')
+        for i, j in mask.nonzero().tolist():
+            observed, baseline, perturbed = (float(values[i, j]) for values in (truth, ref, off))
+            rows.append(dict(species=data.species_names[int(indices[i])], trait=trait_names[j],
+                             variable=bound, observed=observed, predicted_reference=baseline,
+                             predicted_flags_off=perturbed, prediction_change=perturbed - baseline,
+                             absolute_prediction_change=abs(perturbed - baseline),
+                             absolute_error_change=abs(perturbed - observed) - abs(baseline - observed),
+                             directly_exposed=bool(exposed[indices[i]]), scale='original'))
+    return pd.DataFrame(rows)
 
 
 # -- metrics ---------------------------------------------------------
@@ -1346,7 +1411,8 @@ class Tester:
         norm_transform : NormalizeFeatures  (for inverse normalisation)
         trait_names    : list[str]  trait column names
         save_dir       : str / Path  for all outputs
-        compute_xai    : bool  whether to run IG  (Part 2, can be slow)
+        compute_xai    : bool  whether to run IG and applicable location-missingness
+                       sensitivity (Part 2, can be slow)
         n_ig_steps     : int   interpolation steps for Captum IG
         ig_internal_batch_size : int | None  how many IG steps to process per forward pass.
                                 None → all n_ig_steps at once (one batch of n_ig_steps full
@@ -1603,6 +1669,13 @@ class Tester:
         else:
             print("\n====== Part 2: Integrated Gradients attribution ======")
 
+            sensitivity = location_missingness_sensitivity(
+                model, data, test_indices, trait_names, norm_transform, original_truth,
+                self.device, enforce_bounds_order=enforce_bounds_order, reference=ret)
+            if sensitivity is not None:
+                sensitivity.to_csv(save_dir / 'location_missingness_sensitivity.csv', index=False)
+                write_safeguard_log(norm_transform.prediction_diagnostics, save_dir / 'prediction_safeguards.csv')
+
             # --- species-side ---
             sp_attr = _species_ig(
                 model, data, test_indices, trait_names, self.device,
@@ -1646,6 +1719,14 @@ class Tester:
                 "target_trait_masked": True,
                 "trait_representation": trait_mode,
                 "n_ig_steps": n_ig_steps,
+                "spatial_ig_missingness_indicators": "held_fixed",
+                "location_missingness_sensitivity": {
+                    "status": "computed" if sensitivity is not None else "not_applicable",
+                    "intervention": "all_location_missingness_flags_zero; values_and_graph_fixed",
+                    "scale": "original",
+                    "enforce_bounds_order": enforce_bounds_order,
+                    "positive_error_change": "disabling_flags_worsens_error",
+                },
             }, indent=2))
 
         print(f"\nAll results saved to  {save_dir}/")

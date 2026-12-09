@@ -14,19 +14,15 @@ import torch
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
-DEFAULT_RESULTS_DIR = (
-    PROJECT_ROOT / "benchmark_results"
-    if (PROJECT_ROOT / "benchmark_results").exists()
-    else PROJECT_ROOT / "results"
-)
-
 DEFAULT_TRAITS_FILE = PROJECT_ROOT / "data" / "Ferns" / "FernTraits.xlsx"
 
 from analysis_utils import (
     CONFIGURATION_DIRS as BENCHMARK_CONFIG_MAP,
     CONFIGURATION_LABELS as CONFIG_LABELS,
     CONFIGURATION_ORDER,
+    DEFAULT_RESULTS_DIR,  # single canonical definition
     AnalysisConsistencyError,
+    complete_folds,
     model_label,
     parse_baseline_dir,
 )
@@ -227,6 +223,8 @@ def discover_benchmark_metric_rows(results_dir: Path) -> pd.DataFrame:
     deterministic_dir = runs_dir / "deterministic_baselines"
     if deterministic_dir.is_dir():
         for model_dir in sorted(path for path in deterministic_dir.iterdir() if path.is_dir()):
+            if not complete_folds(model_dir, "per_trait_metrics.csv"):
+                continue
             baseline_rows.extend(
                 _read_metric_files(model_dir, "fold_*/per_trait_metrics.csv", model_dir.name, "deterministic_baseline", NO_SEED)
             )
@@ -240,6 +238,8 @@ def discover_benchmark_metric_rows(results_dir: Path) -> pd.DataFrame:
         stochastic_dir = seed_dir / "baselines"
         if stochastic_dir.is_dir():
             for model_dir in sorted(path for path in stochastic_dir.iterdir() if path.is_dir()):
+                if not complete_folds(model_dir, "per_trait_metrics.csv"):
+                    continue
                 baseline_rows.extend(
                     _read_metric_files(model_dir, "fold_*/per_trait_metrics.csv", model_dir.name, "r_baseline", seed)
                 )
@@ -250,6 +250,8 @@ def discover_benchmark_metric_rows(results_dir: Path) -> pd.DataFrame:
         for combination_dir in sorted(path for path in gnn_dir.iterdir() if path.is_dir()):
             metadata = configuration_metadata(combination_dir.name)
             for experiment_dir in sorted(path for path in combination_dir.iterdir() if path.is_dir()):
+                if not complete_folds(experiment_dir, "per_trait_metrics_original.csv"):
+                    continue
                 for frame in _read_metric_files(
                     experiment_dir, "fold_*/per_trait_metrics_original.csv", "gnn", "gnn", seed
                 ):

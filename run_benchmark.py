@@ -117,57 +117,47 @@ class TqdmLoggingHandler(logging.Handler):
             self.handleError(record)
 
 
-# Source files that affect only GNN results; every other hashed file must match
-# for baselines to be reused from an earlier benchmark directory.
-GNN_ONLY_SOURCES = ('train.py', 'run_benchmark.py')
-# Manifest entries that do not affect baseline results.
-REUSE_IGNORED_MANIFEST_KEYS = ('code_sha256', 'reused_baselines', 'start_seed', 'n_seeds')
+SOURCE_FILES = ['run_benchmark.py', 'train.py', 'r_baselines_fit.py', 'loader.py', 'models.py', 'tester.py',
+                'occlusion.py', 'r_models.py', 'ml_baselines.py', 'prediction_bounds.py']
 
 
-def reuse_baselines(source_dir: Path, output_dir: Path, manifest: dict, fingerprints: str, seeds, copy: bool = True) -> dict:
-    """Validate an earlier benchmark directory and hard-link its baseline results for ``seeds``."""
-    import os
-    import shutil
-    source_dir = source_dir.resolve()
-    source_manifest_path = source_dir / 'manifest.json'
-    if not source_manifest_path.is_file():
-        raise SystemExit(f'{source_manifest_path} not found; cannot reuse its baselines.')
-    source = json.loads(source_manifest_path.read_text())
-    problems = [key for key in sorted(set(manifest) | set(source))
-                if key not in REUSE_IGNORED_MANIFEST_KEYS and manifest.get(key) != source.get(key)]
-    problems += [f'code_sha256[{name}]' for name in sorted(set(manifest['code_sha256']) | set(source.get('code_sha256', {})))
-                 if name not in GNN_ONLY_SOURCES and manifest['code_sha256'].get(name) != source.get('code_sha256', {}).get(name)]
-    if (source_dir / 'dataset_fingerprints.txt').read_text() != fingerprints:
-        problems.append('dataset_fingerprints.txt')
-    if (source_dir / 'occlusion_protocol.txt').read_text().strip() != manifest['occlusion']:
-        problems.append('occlusion_protocol.txt')
-    seeds = list(seeds)
-    if not (source['start_seed'] <= seeds[0] and seeds[-1] < source['start_seed'] + source['n_seeds']):
-        problems.append('seeds outside the source run')
-    if problems:
-        raise SystemExit('Cannot reuse baselines; the source run differs in: ' + ', '.join(problems))
-    for seed in seeds:
-        if not (source_dir / 'runs' / f'seed_{seed}' / 'baselines').is_dir():
-            raise SystemExit(f"{source_dir / 'runs' / f'seed_{seed}' / 'baselines'} not found.")
-    if not copy:
-        return {}
-    copied = []
-    for seed in seeds:
-        source_baselines = source_dir / 'runs' / f'seed_{seed}' / 'baselines'
-        target = output_dir / 'runs' / f'seed_{seed}' / 'baselines'
-        if target.exists():
-            continue  # already copied by an earlier (resumed) invocation
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(source_baselines, target, copy_function=os.link)
-        copied.append(seed)
-    LOGGER.info('Reused baselines from %s for %d seeds (%d linked now)', source_dir, len(seeds), len(copied))
-    return {'source': str(source_dir), 'source_manifest_sha256': hashlib.sha256(source_manifest_path.read_bytes()).hexdigest(),
-            'source_code_sha256': source['code_sha256']}
+def manifest_matches(existing: dict, requested: dict) -> bool:
+    """The manifest records the configuration only (no seeds), so any invocation with an
+    identical configuration may add seeds to the same output directory."""
+    return existing == json.loads(json.dumps(requested))
+
+
+def build_manifest(args: argparse.Namespace, fixed_file: Path | None) -> dict:
+    """Configuration shared by every seed in the output directory (seeds are not part of it)."""
+    return {'schema': 4, 'merged_prediction_scale': 'original',
+            'fixed_hyperparameters_sha256': hashlib.sha256(fixed_file.read_bytes()).hexdigest() if fixed_file else None,
+            'r_versions': r_package_versions(),
+            'result_file': args.result_file, 'split_strategy': args.split_strategy, 'occlusion': args.occlusion_protocol,
+            'include_unobserved_species': args.include_unobserved_species,
+            'feature_combinations': FEATURE_COMBINATIONS, 'baselines': BASELINES,
+            'python': sys.version, 'code_sha256': {p: hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in SOURCE_FILES},
+            'python_packages': sorted(f'{d.metadata["Name"]}=={d.version}' for d in importlib.metadata.distributions() if d.metadata.get('Name'))}
+
+
+def seed_is_complete(seed_dir: Path, args_result_file: str, gnn_result_files: list[str]) -> bool:
+    """A seed directory is complete when every baseline and GNN job of every feature combination has its results."""
+    baseline_dir = seed_dir / "baselines"
+    if not (baseline_dir / TREE_COVERAGE_FILE).is_file():
+        return False
+    for use_env, use_phylo, combination_name in FEATURE_COMBINATIONS:
+        models = BASELINES if not (use_env or use_phylo) else COVARIATE_BASELINES
+        for filename in dict.fromkeys([args_result_file, "predictions_min_all.parquet", "predictions_max_all.parquet"]):
+            if len(find_baseline_results(baseline_dir, models, filename, use_env, use_phylo)) != len(models):
+                return False
+        gnn_dir = seed_dir / "gnn" / combination_name
+        if any(not any(gnn_dir.glob(f"*/{filename}")) for filename in gnn_result_files):
+            return False
+    return True
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("n_seeds", type=int, help="Number of consecutive seeds to run")
+    parser.add_argument("n_seeds", type=int, help="Number of consecutive seeds to run now; earlier seeds in the output directory stay and are aggregated with the new ones")
     parser.add_argument("--start-seed", type=int, default=42, help="First seed (default: 42)")
     parser.add_argument("--parallel-seeds", type=int, default=1, help="Number of complete seed suites to run concurrently (default: 1)")
     parser.add_argument("--occlusion-protocol", choices=("paired", "individual"), default="paired", help="Shared target masking protocol for all models")
@@ -181,12 +171,6 @@ def parse_args() -> argparse.Namespace:
         help="Per-model merged file to aggregate (default: predictions_max_all.parquet)",
     )
     parser.add_argument('--split-strategy', choices=['random', 'stable', 'louvain', 'genus', 'clade'], default='random')
-    parser.add_argument(
-        "--reuse-baselines-from", type=Path, default=None,
-        help="Copy (hard-link) the baseline results of these seeds from an earlier benchmark directory instead of "
-             "recomputing them. Refused unless that run used the same data, protocol, baseline code and fixed "
-             "hyperparameters; only GNN-only code (%s) may differ." % ", ".join(GNN_ONLY_SOURCES),
-    )
     parser.add_argument(
         "--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR"), default="INFO",
         help="Terminal logging verbosity (default: INFO)",
@@ -394,42 +378,22 @@ def main() -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     shared_args = ['--split_strategy', args.split_strategy]
     fixed_file = output_dir / 'hyperparameters.yaml'
-    source_fixed = args.reuse_baselines_from / 'hyperparameters.yaml' if args.reuse_baselines_from else None
-    if source_fixed is not None and source_fixed.is_file() and not fixed_file.exists():
-        # The reused baselines were fitted with these fixed parameters; the manifest check compares their hash.
-        fixed_file.write_bytes(source_fixed.read_bytes())
     args._fixed_file = fixed_file if fixed_file.is_file() else None
-    source_files = ['run_benchmark.py', 'train.py', 'r_baselines_fit.py', 'loader.py', 'models.py', 'tester.py', 'occlusion.py', 'r_models.py', 'ml_baselines.py', 'prediction_bounds.py']
-    manifest = {'schema': 3, 'merged_prediction_scale': 'original', 'start_seed': args.start_seed, 'n_seeds': args.n_seeds,
-                'fixed_hyperparameters_sha256': hashlib.sha256(fixed_file.read_bytes()).hexdigest() if args._fixed_file else None,
-                'r_versions': r_package_versions(),
-                'result_file': args.result_file, 'split_strategy': args.split_strategy, 'occlusion': args.occlusion_protocol,
-                'include_unobserved_species': args.include_unobserved_species,
-                'feature_combinations': FEATURE_COMBINATIONS, 'baselines': BASELINES,
-                'python': sys.version, 'code_sha256': {p: hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in source_files},
-                'python_packages': sorted(f'{d.metadata["Name"]}=={d.version}' for d in importlib.metadata.distributions() if d.metadata.get('Name'))}
+    manifest = build_manifest(args, args._fixed_file)
     inputs = [Path('data/Ferns/FernTraits.xlsx'), Path('ftol_tree.R')]
     fingerprints = ''.join(f'{path} {hashlib.sha256(path.read_bytes()).hexdigest()}\n' for path in inputs)
     fingerprints += r_library_fingerprints()
     fingerprints += f'include_unobserved_species {str(args.include_unobserved_species).lower()}\n'
     seeds = range(args.start_seed, args.start_seed + args.n_seeds)
-    reuse_source = None
-    if args.reuse_baselines_from is not None:
-        if args.reuse_baselines_from.resolve() == output_dir:
-            raise SystemExit('--reuse-baselines-from must differ from --output-dir.')
-        source_manifest = args.reuse_baselines_from / 'manifest.json'
-        reuse_source = {'source': str(args.reuse_baselines_from.resolve()),
-                        'source_manifest_sha256': hashlib.sha256(source_manifest.read_bytes()).hexdigest()
-                        if source_manifest.is_file() else None}
-        manifest['reused_baselines'] = reuse_source
-        reuse_baselines(args.reuse_baselines_from, output_dir, manifest, fingerprints, seeds, copy=False)
     manifest_path = output_dir / 'manifest.json'
     manifest_text = json.dumps(manifest, indent=2, sort_keys=True) + '\n'
-    if manifest_path.exists() and manifest_path.read_text() != manifest_text:
-        raise SystemExit('Benchmark manifest differs; choose a fresh output directory.')
-    if not manifest_path.exists() and runs_dir.exists() and any(runs_dir.iterdir()):
-        raise SystemExit('Existing runs lack a complete manifest; choose a fresh output directory.')
-    manifest_path.write_text(manifest_text)
+    if manifest_path.exists():
+        if not manifest_matches(json.loads(manifest_path.read_text()), manifest):
+            raise SystemExit('Benchmark manifest differs from the requested configuration; choose a fresh output directory.')
+    else:
+        if runs_dir.exists() and any(runs_dir.iterdir()):
+            raise SystemExit('Existing runs lack a complete manifest; choose a fresh output directory.')
+        manifest_path.write_text(manifest_text)
     marker = output_dir / 'occlusion_protocol.txt'
     if marker.exists() and marker.read_text().strip() != args.occlusion_protocol:
         raise SystemExit('The output directory contains a different occlusion protocol; choose a fresh directory.')
@@ -442,9 +406,6 @@ def main() -> None:
     if not dataset_marker.exists() and runs_dir.exists() and any(runs_dir.iterdir()):
         raise SystemExit('Existing benchmark runs have no dataset fingerprints; choose a fresh output directory.')
     dataset_marker.write_text(fingerprints)
-    if reuse_source is not None:
-        provenance = reuse_baselines(args.reuse_baselines_from, output_dir, manifest, fingerprints, seeds)
-        (output_dir / 'reused_baselines.json').write_text(json.dumps(provenance, indent=2, sort_keys=True) + '\n')
     args._runs_dir = runs_dir
     total_jobs = args.n_seeds * (2 * len(FEATURE_COMBINATIONS))
     LOGGER.info(
@@ -459,11 +420,21 @@ def main() -> None:
             for future in as_completed(futures):
                 future.result()
 
-    LOGGER.info("All requested seed suites completed and validated; aggregating all their contributions")
-
     # Result files to collect: include both min and max by default plus any explicit result-file
     default_result_files = ["predictions_min_all.parquet", "predictions_max_all.parquet", LONG_RESULT_FILE]
     result_files = list(dict.fromkeys([args.result_file] + default_result_files))
+
+    # Aggregates cover every complete seed in the directory (this and earlier invocations): the
+    # manifest guarantees that they share one configuration. Incomplete seeds are left out and reported.
+    present = sorted(int(path.name.split('_')[1]) for path in runs_dir.glob('seed_*')
+                     if path.is_dir() and path.name.split('_')[1].isdigit())
+    aggregate_seeds = [seed for seed in present if seed_is_complete(runs_dir / f'seed_{seed}', args.result_file, result_files)]
+    if set(seeds) - set(aggregate_seeds):
+        raise FileNotFoundError(f"Requested seeds are not complete after the run: {sorted(set(seeds) - set(aggregate_seeds))}")
+    if set(present) - set(aggregate_seeds):
+        LOGGER.warning("Seeds present but incomplete, not aggregated: %s", sorted(set(present) - set(aggregate_seeds)))
+    LOGGER.info("Requested seed suites completed and validated; aggregating %d complete seeds (%s-%s)",
+                len(aggregate_seeds), aggregate_seeds[0], aggregate_seeds[-1])
 
     # Prepare aggregation containers per result file and combination
     aggregated_predictions: dict[str, dict[str, list[pd.DataFrame]]] = {
@@ -476,7 +447,7 @@ def main() -> None:
     }
 
     # Per-seed results: detect all seed_* directories and collect per-file
-    for seed in seeds:
+    for seed in aggregate_seeds:
         seed_dir = runs_dir / f"seed_{seed}"
 
         baseline_dir = seed_dir / "baselines"
@@ -559,7 +530,7 @@ def main() -> None:
 
     # Reversed (min > max) predictions before projection, for every seed and model.
     order_tables = []
-    for seed in seeds:
+    for seed in aggregate_seeds:
         seed_dir = runs_dir / f"seed_{seed}"
         for use_env, use_phylo, combination_name in FEATURE_COMBINATIONS:
             models = COVARIATE_BASELINES if use_env or use_phylo else BASELINES

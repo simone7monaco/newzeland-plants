@@ -126,18 +126,27 @@ def get_args(argv=None):
     parser.add_argument('--split_strategy', type=str, default='random', choices=['random', 'stable', 'louvain', 'genus', 'clade'], help='Outer CV split strategy')
     parser.add_argument('--seed', type=int, default=42, help='Random seed used for splitting and training')
 
-    parser.add_argument('--lr', type=float, default=0.00941, help='Learning rate for the optimizer')
+    parser.add_argument('--lr', type=float, default=0.0015030391980482283, help='Learning rate for the optimizer')
     parser.add_argument('--weight_decay', type=float, default=0.0, help='L2 penalty passed to Adam (0 disables)')
     parser.add_argument('--refit_outer_train', type=str2bool, nargs='?', const=True, default=True, help='After checkpoint selection on the inner validation mask, retrain from the same initialization on all outer-training cells for the selected number of epochs, and evaluate that model')
+    parser.add_argument('--tuning_objective', choices=['validation_cells', 'species_holdout'], default='species_holdout',
+                        help='Score returned with --selection_only. validation_cells: best loss on the inner-validation cells. '
+                             'species_holdout: as the ML baselines\' inner CV, hold out 20%% of the outer-training species, '
+                             'fit (selection and refit) on the rest, hide each trait group of the held-out species in turn and '
+                             'return the normalized MSE, averaged over traits and bounds')
     parser.add_argument('--selection_only', type=str2bool, nargs='?', const=True, default=False, help='Stop after checkpoint selection and return the best inner-validation loss (used by tune_gnn.py; no test evaluation)')
     parser.add_argument('--gnn_module', type=str, default='GATv2Conv', help="GNN attention module")#, choices=['GATConv', 'GATv2Conv', 'TransformerConv'])
-    parser.add_argument('--hidden_channels', type=int, default=256, help='Number of hidden channels in the GNN')
-    parser.add_argument('--num_layers', type=int, default=2, help='Number of GNN layers')
+    parser.add_argument('--hidden_channels', type=int, default=128, help='Number of hidden channels in the GNN')
+    parser.add_argument('--num_layers', type=int, default=1, help='Number of attention layers in each graph network (location and species)')
+    parser.add_argument('--phylo_k', type=int, default=10, help='Link each species to its k nearest relatives by patristic distance (distance kept as edge feature); -1 to link to all relatives within a median-distance threshold')
+    parser.add_argument('--species_residual', type=str2bool, nargs='?', const=True, default=True, help='Skip connection around the species graph network')
+    parser.add_argument('--location_missing_indicators', type=str2bool, nargs='?', const=True, default=True, help='Add one missingness indicator per location covariate to the location encoder input (missing values are mean-filled)')
+    parser.add_argument('--env_aggregation', choices=['attention', 'mean_std'], default='mean_std', help='Environment message: attention mean only, or attention mean plus SD over the occupied locations and their number')
     parser.add_argument('--dropout', type=float, default=0.1, help='Dropout rate for the GNN')
     parser.add_argument('--scheduler', type=str, default='cosine', help='Learning rate scheduler type', choices=[None, 'plateau', 'cosine', 'step'])
 
     parser.add_argument('--loss', type=str, default='deterministic', choices=['deterministic', 'dist_normal', 'dist_lognormal'], help='Output distribution type')
-    parser.add_argument('--mask_ratio', type=float, default=0.25, help='Masking ratio for input features at training time')
+    parser.add_argument('--mask_ratio', type=float, default=0.10, help='Masking ratio for input features at training time')
     parser.add_argument('--occlusion_protocol', choices=['paired', 'individual'], default='paired', help='Mask fertile/sterile pairs jointly or reproduce individual-trait occlusion')
     parser.add_argument('--kl_weight', type=float, default=1.0, help='Weight for the KL divergence loss term')
     parser.add_argument('--smoothness_weight', type=float, default=0.0, help='Weight for the graph smoothness loss')
@@ -373,6 +382,7 @@ def main(args, tester: Tester | None, trial: optuna.trial.Trial | None = None) -
         traits_filename=trait_file,
         invalid_bounds_policy=args.invalid_bounds_policy,
         include_unobserved_species=args.include_unobserved_species,
+        phylo_k=args.phylo_k if args.phylo_k > 0 else None,
     )
     trait_names = dataset.trait_names
     occlusion_groups = trait_groups(trait_names, args.occlusion_protocol)
@@ -393,7 +403,17 @@ def main(args, tester: Tester | None, trial: optuna.trial.Trial | None = None) -
 
     # Fit preprocessing on outer-training species only; transform the complete
     # graph afterward so evaluation uses the same fold-specific scale.
+    split_k, split_seed = args.k, seed
     raw_train_data, _ = data_split(raw_data, k=args.k, seed=seed, split_strategy=args.split_strategy)
+    holdout_indices = None
+    if args.selection_only and args.tuning_objective == 'species_holdout':
+        # Nested split inside the outer-training species: the outer-training
+        # graph plays the role of the full graph and one inner fold (20% of its
+        # species) the role of the test species. Outer-test species are dropped.
+        raw_data = raw_train_data
+        split_k, split_seed = 0, seed + 1000 + args.k
+        raw_train_data, _ = data_split(raw_data, k=split_k, seed=split_seed, split_strategy='random')
+        holdout_indices = torch.where(raw_data.test_mask)[0]
     # The inner-validation cells are chosen from the outer-training observations
     # BEFORE fitting, and are excluded from the fit, so that checkpoint selection
     # never uses preprocessing statistics computed on its own targets.
@@ -416,12 +436,15 @@ def main(args, tester: Tester | None, trial: optuna.trial.Trial | None = None) -
                             trait_feature_keys=trait_feature_keys, occlusion_groups=occlusion_groups,
                             bounds_parameterization=args.bounds_parameterization,
                             use_phylo_embeddings=args.use_phylo_embeddings,
-                            use_phylo_edges=args.use_phylo_edges)
+                            use_phylo_edges=args.use_phylo_edges,
+                            species_residual=args.species_residual,
+                            env_aggregation=args.env_aggregation,
+                            location_missing_indicators=args.location_missing_indicators)
     model = model.to(device)
     # The refit restarts from exactly this initialization.
     initial_state = deepcopy(model.state_dict())
 
-    train_data, _ = data_split(data, k=args.k, seed=seed, split_strategy=args.split_strategy)
+    train_data, _ = data_split(data, k=split_k, seed=split_seed, split_strategy=args.split_strategy if holdout_indices is None else 'random')
     validation_targets = tuple(getattr(train_data, key).clone() for key in trait_feature_keys)
     train_data = mask_trait_inputs(train_data, validation_mask, trait_feature_keys)
     validation_data = train_data.clone()
@@ -458,6 +481,19 @@ def main(args, tester: Tester | None, trial: optuna.trial.Trial | None = None) -
             raise ValueError('No checkpoint was selected on the inner validation mask.')
         model.load_state_dict(selection['state'])
 
+    if args.selection_only and holdout_indices is not None:
+        if args.refit_outer_train:
+            norm_transform, data, order_penalty_scale = fit_normalization(args, raw_data, raw_train_data, trait_names)
+            refit_train_data, _ = data_split(data, k=split_k, seed=split_seed, split_strategy='random')
+            model.load_state_dict(initial_state)
+            run_training(args, model, refit_train_data.to(device), loss_fn, trait_feature_keys, norm_transform,
+                         order_penalty_scale, n_epochs=selection['epoch'] + 1, desc='Refit (inner training)')
+        score = species_holdout_score(model, data, holdout_indices)
+        print(f"Species-holdout score (normalized MSE): {score:.4f}")
+        if args.use_wb:
+            wandb.finish()
+        return score
+
     if args.selection_only:
         if args.use_wb:
             wandb.finish()
@@ -491,7 +527,7 @@ def main(args, tester: Tester | None, trial: optuna.trial.Trial | None = None) -
         norm_transform.prediction_diagnostics.extend(calibration_diagnostics)
         if args.load_checkpoint is None:
             refit_epochs = selection['epoch'] + 1
-            refit_train_data, _ = data_split(data, k=args.k, seed=seed, split_strategy=args.split_strategy)
+            refit_train_data, _ = data_split(data, k=split_k, seed=split_seed, split_strategy=args.split_strategy if holdout_indices is None else 'random')
             model.load_state_dict(initial_state)
             run_training(args, model, refit_train_data.to(device), loss_fn, trait_feature_keys, norm_transform,
                          order_penalty_scale, n_epochs=refit_epochs, desc='Refit (outer training)')
@@ -531,6 +567,33 @@ def main(args, tester: Tester | None, trial: optuna.trial.Trial | None = None) -
     if args.use_wb:
         wandb.finish()
     return float(selection['loss']) if selection is not None else float('nan')
+
+
+def species_holdout_score(model, data, holdout_indices) -> float:
+    """Normalized MSE of held-out species with each trait group hidden in turn.
+
+    Mirrors the test protocol (tester.leave_one_trait_out) and the ML baselines'
+    inner-CV score (MSE on the fitted transformed scale): the MSE is computed per
+    trait and bound over observed held-out cells, then averaged.
+    """
+    from tester import leave_one_trait_out
+    model.eval()
+    with torch.no_grad():
+        result = leave_one_trait_out(model, data, holdout_indices.cpu(), device)
+    eval_mask = result['eval_mask']
+    errors = []
+    for key, truth in (('pred_min', data.species_x_min), ('pred_max', data.species_x_max)):
+        truth = truth.to(device)[holdout_indices.to(device)]
+        for j in range(eval_mask.size(1)):
+            cells = eval_mask[:, j]
+            if cells.any():
+                errors.append(torch.mean((result[key][cells, j] - truth[cells, j]) ** 2).item())
+    if not errors:
+        raise ValueError('No observed held-out cells to score.')
+    score = float(np.mean(errors))
+    if not np.isfinite(score):
+        raise ValueError('Non-finite species-holdout score.')
+    return score
 
 
 def fit_calibration(args, model, validation_data, validation_mask, validation_targets, trait_feature_keys,

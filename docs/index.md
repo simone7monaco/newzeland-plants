@@ -21,6 +21,7 @@ This bundle records what the paper describes, what the repository currently impl
 - [Interpretation analyses](experiments/explainability-and-phylogeny.md): IG, error transitions and local analyses.
 - [Species and occlusion comparison](findings/species-occlusion-one-seed.md): one-seed factorial results and limits.
 - [Published benchmark findings](findings/benchmark.md): reported results, sources and limitations.
+- [GNN pathway diagnostics](findings/gnn-pathway-diagnostics.md): why the GNN ignores the environment and gains little from phylogeny (dense species graph), with candidate fixes.
 - [Audit of manuscript and implementation](findings/consistency-audit.md): confirmed discrepancies and unresolved provenance.
 - [Spatial diagnostic and ordered bounds](findings/reviewer-diagnostics.md): results from the reviewer-response work.
 - [Updates](updates/index.md): recent changes, validation and work still outstanding.

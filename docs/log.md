@@ -1,5 +1,155 @@
 # Documentation update log
 
+## 2026-12-09 — Manuscript `\LLM{}` markers for pending updates
+
+- **Update (manuscript)**: markers placed at the cutoff counts (Methods), the not-yet-described component ablation and grouped-fold evaluation (Methods and Validation), the historical ablation numbers and aggregation (Results and Discussion, including 4.511), the historical ranking sentence (Discussion) and the abstract. Existing markers kept (seed count, location-missingness and altitude appendices, benchmark-results block). No numbers or claims changed.
+
+## 2026-12-09 — Altitude robust scale: notebook figure and manuscript appendix draft
+
+- **Update (notebook)**: notebook 01 gains a figure/table for the appendix: per model, NRMSE-IQR (own IQR), `NRMSE_IQR_robust` and MAE in metres for the altitude minimum and maximum (mean ± SD and median over seeds, training-mean reference), saved to `figures/appendix_altitude_robust_scale.pdf`. Executed end to end on the 21 available seeds; saved notebook outputs not refreshed.
+- **Update (manuscript)**: the Methods sentence on the cutoff now refers to the new Appendix `app:altitude-robust-scale` (why the 10 m IQR of the altitude minimum is unstable, the 10% rule that selects only that output, and the MAE in metres) instead of an open decision; the appendix is a draft placeholder with `\LLM{}` markers for the numbers and the final wording. The figure must be copied into the Paper folder (a placeholder box is shown until then).
+- **Decision (documented)**: the robust scale is not applied to other outputs (it would shrink minima 4–5× and inflate maxima 1.3–1.8× artificially).
+- **Open**: refresh with the 50-seed results; final wording; copy the figure.
+
+## 2026-12-09 — Evaluation cutoff changed to 2× the training maximum
+
+- **Decision**: `apply_evaluation_cutoff` now caps at `factor` × the fold's training maximum with `EVALUATION_CUTOFF_FACTOR = 2` (was 1×). Comparison on seeds 42–62 (1,109,850 cells): none / 1× / 2× capped 0 / 138 / 54 cells. Non-altitude seed-level NRMSE-IQR changes: 1× up to 0.358, 2× up to 0.034, so 2× removes the distortion of legitimate overshoots in stipes and fronds. Catastrophic altitude values are still removed: MLP env+phylo altitude-minimum mean 208.5 → 17.2 (1×: 15.2), maximum seed 3,459 → 28.6; GNN env+phylo 22.5 → 15.3 (1×: 14.1), maximum 127 → 22; altitude maximum: MLP env+phylo mean 3.59 → 0.56. The mean–median gap for the altitude minimum is larger than at 1× (GNN env+phylo 15.3 vs median 14.1), because a cap of 2× the training maximum is still thousands of metres against an IQR of 10 m; the robust pooled-IQR scale remains the remedy for that denominator.
+- **Update**: docs, README, TODO, notebooks 01/03 text and manuscript sentence (now "twice the largest training value", 54 cells) aligned. The grouped notebook caps 35 of 118,692 cells (seeds 42–59).
+- **Validation**: `EvaluationCutoffTests` updated and passing.
+
+## 2026-12-09 — Evaluation-level cutoff and robust altitude scale
+
+- **Fix (analysis only)**: `analysis_utils.apply_evaluation_cutoff` / `cutoff_summary` cap every model's saved prediction at the largest observed value of the fold's outer-training species; notebooks 01 and 03 apply it. Training, exports and the `benchmark_results_gnn_v2` manifest are untouched (`analysis_utils.py` is not a manifest source file). 138 of 1,109,850 comparison cells are capped on seeds 42–62; Alt mean NRMSE-IQR of the minimum falls from 22.5 to 14.1 (GNN full), 31.0 to 14.1 (GNN environment only), 41.4 to 13.8 (GNN baseline); non-altitude seed-level values change by at most 0.36 (MLP, mostly 1.1–2.2× overshoots).
+- **Update**: `cohort_scales` adds the pooled min/max IQR and a `degenerate_iqr` flag (own IQR < 10% of pooled; only the altitude minimum); `global_metrics` adds `NRMSE_IQR_robust`/`NMAE_IQR_robust`. All models then score 0.14–0.16 on the altitude minimum, so it is not discriminative and is not interpreted. No rerun needed.
+- **Update**: [analysis conventions](experiments/analysis-conventions.md), [metrics](experiments/metrics-and-aggregation.md), [prediction safeguards](methodology/prediction-safeguards.md), [grouped splits](experiments/grouped-splits.md), README, TODO; manuscript Validation section mentions the cutoff and, as a placeholder pending your decision, the robust altitude scale.
+- **Validation**: three new tests (`EvaluationCutoffTests`: cap from other folds only, summary, pooled scale) pass; notebook 01 executes end to end on the 21 available seeds and notebook 03 on the 9 grouped seeds (outputs not saved in the repository notebooks). Saved outputs of notebook 01 are stale.
+- **Open**: upstream fix of the inverse; manuscript decision on the robust scale; spore outliers (up to 168,483) still dominate spore RMSE.
+
+## 2026-12-09 — Interim check of the running experiments
+
+- **Validation**: at 10:46 the grouped runs had 9 seeds per strategy (42–50) and the 50-seed extension was on seed 62 (baselines env_phylo, env_only, phylo_only done; ~45 min per seed so far, so roughly a day for 30 seeds). Notebook 03 ran on the 9 complete seeds (a functional check, not a result).
+- **Open (defect, not fixed)**: huge altitude predictions on blocked folds. Clade seed 43, fold 2 (Austroblechnum): `Alt` predictions of 1.0e13 on the original scale (observed maximum 2,150); 6 clade and 2 genus cells exceed 10× the observed maximum; the random-split runs peak at 1.7e4 (about 8×). `bounded_inverse` clips transformed predictions to the training range ± 1 SD but falls back only when the inverse is non-finite, so a finite, extreme Yeo–Johnson inverse passes. One such cell dominates the pooled NRMSE-IQR of altitude (clade ≈ 10^9). Same family as TODO R5.2; the fix touches hashed files and was deferred so that the running benchmark keeps one code version. Spore NRMSE-IQR (~15–18 for all strategies) is dominated by the known spore outliers (up to 168,483).
+- **Validation (extent, same day)**: the defect is not specific to grouped folds. Scan of `benchmark_results_gnn_v2` (seeds 42–62, 25 models/configurations, 1,142,064 evaluated cells): 14 cells exceed 10× the observed maximum, all `Alt`: GNN no_env_no_phylo 2 (max 21×), phylo_only 2 (24×), and MLP env 4 (12×) and env_phylo 6 (215×, 461,500 vs observed max 2,150); GNN env_phylo peaks at 7.8× and env_only at 8.7×. No other trait, and no tree-based, MICE, RF or XGBoost run, is affected. Effect on seed-level `Alt` NRMSE-IQR: GNN env_phylo `min` has median 13.8 but one seed at 125; MLP env_phylo `min` median 15.9, mean 205, one seed at 3,392. Separately, the `Alt` minimum has IQR 10, so its NRMSE-IQR is large for every model. Seed means for `Alt` are therefore outlier-sensitive and the 20-seed Table 1 values for MLP and GNN altitude must not be used as they stand.
+- **Open**: the notebook's mean over outputs is meaningless until this is resolved; consider also reporting medians/MAE or capping.
+
+## 2026-12-09 — 50-seed extension and grouped-fold runs launched
+
+- **Update**: 30 new seeds (62–91) added to `benchmark_results_gnn_v2/` with the default `run_benchmark.py` (baselines included, `--parallel-seeds 1`, GPU 1, screen `bench50_gpu1`); the benchmark is to rest on 50 seeds (42–91) once complete. Running, not finished.
+- **Update**: genus- and clade-blocked GNN env+phylo runs (`benchmark_results_grouped/lane.sh`, seeds 42–61, GPU 0, screen `grouped_gpu0`, sequential, no XAI, no baselines); new page [grouped splits](experiments/grouped-splits.md) and appendix notebook `notebooks/03_appendix_grouped_splits.ipynb`.
+- **Fix**: `data_split(..., 'clade')` failed with `AttributeError: tree_newick` because the `Data` object lacked the tree; `PlantDataset.__getitem__` now attaches it. Genus and random splits unaffected. The first clade run (seed 42) crashed with this error and was relaunched after the fix.
+- **Decision / provenance caveat**: the edit changes the `loader.py` hash in the manifest of `benchmark_results_gnn_v2` after seeds 62+ had started; the manifest was deliberately not rewritten, so a `run_benchmark.py` resume in that folder will be rejected until the hash is reconciled. Seeds before the edit ran with identical random-split behaviour.
+- **Validation**: all unit tests pass; genus seed 42 (~2.3 min) and clade seed 42 (~2.3 min) completed; the notebook ran end to end on seed 42 only (one seed: SDs undefined). Genus/clade folds are identical across seeds, so seeds do not probe fold sensitivity.
+
+## 2026-12-09 — Final audit: experiments, TODO, responses and manuscript setting
+
+- **Validation**: Checked artifacts on disk against the reviewer items. Complete: `benchmark_results_gnn_v2/` (20 seeds, random folds, paired occlusion, four GNN configurations, nine baselines, IG, location-missingness sensitivity export for 20 seeds × 5 folds). Not run: genus/clade-blocked folds, component ablation, individual-occlusion and monomorphic/dimorphic comparisons, masking-rate and prediction-interval evaluation, spatial-resolution sensitivity, matched analysis excluding grafted/absent taxa, IG/permutation checks, log-ratio/Moran reanalysis. Not implemented: paired differences with resampling intervals and multiplicity correction. The experiments are therefore not concluded.
+- **Fix**: [Reviewer responses](updates/reviewer-responses.md) got a status banner listing which drafted statements are backed by artifacts and which are still prospective; TODO has a status block and corrected annotations (the 2026-11-30 five-seed benchmark and "GNN rerun to be launched" are superseded by the 20-seed run). [Benchmark protocol](experiments/benchmark-protocol.md) states the scope of the v2 folder.
+- **Fix**: GNN tuning study `results/gnn_tuning_v2` holds 70 trials (64 completed, 6 pruned), not 62 + 6 (two late trials finished after the earlier snapshot; the winner, trial 37, is unchanged). [Tuning page](methodology/gnn-tuning-and-refit.md) corrected; the manuscript said both 65 and 62 + 6.
+- **Update (manuscript, methods only)**: Validation section and hyperparameter appendix give the trial counts above; the seed placeholder now states the 20-seed design (seeds 42–61); results placeholders unchanged. Other methodology, setting and parameter statements (architecture, defaults, baselines, search spaces, package versions, NRMSE-IQR) were checked against `train.py`, `tune_gnn.py`, `ml_baselines.py`, `loader.py`, `analysis_utils.py` and the v2 manifest and agree.
+- **Open**: run the missing experiments or soften the corresponding statements; paired-interval analysis code; execute notebooks 01/02 on the 20-seed benchmark; fill the location-missingness appendix.
+
+## 2026-12-04 — Single results-directory default
+
+- **Fix**: `benchmark_analysis.py` defined its own `DEFAULT_RESULTS_DIR` (`benchmark_results_gnn_holdout`), diverging from `analysis_utils` (`benchmark_results_gnn_v2`). It now imports the canonical one, so `ablation_extractor.py` also follows it. [Benchmark protocol](experiments/benchmark-protocol.md) updated: the v2 benchmark completed (20 seeds, aggregated). Notebook saved outputs still show the old folder until re-executed.
+- **Validation**: `benchmark_analysis.DEFAULT_RESULTS_DIR is analysis_utils.DEFAULT_RESULTS_DIR`; all 79 unit tests pass in `r-baselines`.
+
+## 2026-12-03 — Revised-architecture GNN benchmark started
+
+- **Update**: `benchmark_results_gnn_v2/` created (baselines of seeds 42–61 hard-linked from `benchmark_results/`; manifest, fingerprints and occlusion marker written with the runner's functions; fingerprints identical). GNN-only run of the revised model with trial-37 defaults launched as two screen invocations, one per GPU. Restarted at 12:56 so that env_phylo finishes for all 20 seeds first (`lane.sh`, runner code unchanged); interrupted phylo_only folders of seeds 42 and 52 deleted. Documented in the [benchmark protocol](experiments/benchmark-protocol.md).
+- **Open**: results pending; point `analysis_utils.DEFAULT_RESULTS_DIR` and notebooks to the new folder once complete.
+
+## 2026-12-03 — GNN candidate seed robustness check
+
+- **Validation**: the six best trials of `results/gnn_tuning_v2` and the previous default were rescored on split seeds 101–105 (env+phylo, species_holdout objective, 5 folds; `diagnostics/gnn_candidate_reeval.py`, 35 runs, `results/gnn_candidate_reeval/`). Trial 37 kept the lowest mean (0.484, SD 0.038); trial 65 is practically tied (0.486). Seed differences dominate candidate differences.
+- **Decision**: trial 37 stays the default; no code default changed. Documented in [tuning](methodology/gnn-tuning-and-refit.md); one sentence added to the manuscript hyperparameter appendix.
+
+## 2026-12-02 — GNN defaults re-tuned on the revised architecture
+
+- **Decision**: the held-out-species search on the revised architecture (`results/gnn_tuning_v2`, 62 completed and 6 pruned trials, tuning seed 7) selected trial 37: hidden 128, one attention layer, dropout 0.1, lr 1.50e-3, weight decay 0, mask 0.10, visible weight 0.1 (loss 0.483 vs 0.520 for the previous default). Set as the `train.py` defaults and `tune_gnn.SELECTED`; the previous winner is kept as reference `HOLDOUT_SEARCH_BEST`.
+- **Update**: [tuning](methodology/gnn-tuning-and-refit.md), [graph and model](methodology/graph-and-model.md), [pathway diagnostics](findings/gnn-pathway-diagnostics.md), README and TODO. Manuscript hyperparameter appendix: placeholders filled (trial counts and scores) and table values updated (1 layer, lr 1.50e-3, visible 0.1).
+- **Open**: the winner is the only one-layer trial near the top (next best 0.496, two layers). The 20-seed benchmark of this configuration has not been run.
+
+## 2026-12-02 — Environmental missingness sensitivity and appendix support
+
+- **Update**: `tester.py` now exports paired held-out original-scale prediction/error changes with all location missingness flags disabled when XAI is enabled for an applicable min/max model; environmental values, graphs and target masking remain fixed. Metadata distinguishes this intervention from IG, which holds flags fixed. Safeguard logs keep separate intervention stages.
+- **Update**: `analysis_utils.py` loads and validates complete five-fold sensitivity runs. Notebook 02 has two new cells explaining the protocol and plotting prediction shifts and MAE changes by trait/bound with seed coverage; absent historical exports are not zero effects. Added the [protocol](experiments/location-missingness-sensitivity.md), updated analysis, benchmark, attribution and safeguard documentation, README and TODO.
+- **Update (manuscript)**: Environmental attribution Results now open with the conditional-IG notice and appendix reference; Methods qualify the zero baseline. New appendix defines the intervention and leaves results as an explicit placeholder. Reviewer responses were not changed.
+- **Validation**: All 79 unit tests passed in `r-baselines`, including paired masking, unchanged inputs, missing/disabled flags, zero-effect case, original-scale error direction, and incomplete/inconsistent exports. A synthetic real-GNN/fitted-normalizer smoke check produced eight evaluated rows; the new notebook cell handled both absent exports and synthetic complete-fold exports and rendered two figures. No benchmark or biological findings were generated; notebook saved outputs remain unexecuted.
+- **Open**: Evaluate revised-model checkpoints, inspect coverage and sensitivity, and complete the appendix with measured results and run provenance.
+
+## 2026-12-02 — Paper appendix aligned with the final hyperparameter search
+
+- **Update (manuscript)**: Appendix "Model hyperparameters" now refers to the held-out-species search on the final architecture (`results/gnn_tuning_v2/`, running) instead of trial 55 of the earlier search; the selected trial, completed count and table values are `\LLM{}` placeholders until it ends. Removed the "not re-tuned" sentence; the earlier winner is described as a reference trial. Table adds the phylogenetic graph (k = 10), skip connection, environmental message (mean, SD, count) and missing-location handling, and corrects the attention heads (the species–location GATConv has one head, not four). Other table entries checked against `train.py`/`loader.py` defaults.
+
+## 2026-12-02 — Missingness indicators for location covariates
+
+- **Update**: `NormalizeFeatures.forward` records `spatial_global_missing` (1 where a location covariate was missing before mean-filling); `TraitsPredictor` appends it to the location encoder input (`--location_missing_indicators`, default true; `false` = earlier input). Legacy checkpoints load with the flag off (`diagnostics/gnn_pathway_ablation.py ... legacy`).
+- **Validation**: `tests/test_gnn_architecture.py::LocationMissingnessTests`; full suite (75 tests) passes. One-fold smoke run (`train.py --k 0 --seed 42 --compute_xai true`) completes. Effect not measured; the seed-42 check of the revised architecture predates this change.
+- **Update (manuscript)**: Appendix "Environmental feature domains" acknowledges the geographic missingness on outlying islands and its handling.
+
+## 2026-12-02 — Revised GNN architecture: k-nearest phylogenetic graph, skip connection, environment spread, layer count
+
+- **Update**: `loader.py` builds a k-nearest-relative species graph when `PlantDataset(phylo_k=k)` is given (`phylo_knn_edges_to_remove`: ties at the k-th distance included, symmetrized, only cohort species count, patristic distance kept as edge attribute; cache name `..._phyk{k}_v9.pt`). Without `phylo_k` the median-threshold graph is unchanged, so baselines and the `louvain`/`clade` splits are unaffected. `train.py --phylo_k` defaults to 10 (-1 = median graph).
+- **Update**: `models.TraitsPredictor` adds a linear skip connection around the species graph network (`--species_residual`, default true) and an environment message of attention mean + SD of projected location embeddings + log(1 + locations) (`--env_aggregation mean_std`, default; `attention` = earlier message).
+- **Fix**: `models.GNN` now builds exactly `num_layers` attention layers (before, 1 and 2 both built two). The `train.py` default becomes `--num_layers 2`, the same network as the tuned one; `tune_gnn.SELECTED` records 2 with a note. Old checkpoints load with `--num_layers 2 --phylo_k -1 --species_residual false --env_aggregation attention` (`diagnostics/gnn_pathway_ablation.py ... legacy` reproduces the earlier ablation exactly).
+- **Validation**: `tests/test_gnn_architecture.py` (k-nearest edges with ties and non-cohort tips, layer count, skip/aggregation variants, SD and count values); full suite passes. Seed-42 five-fold functional check in a scratch directory: env+phylo GNN 0.927 mean NRMSE-IQR over 9 outputs (earlier GNN 1.101; best ML 1.005), and the environment message is now used (normalized MSE 0.442 → 0.484 when zeroed). One seed, not a result; see [GNN pathway diagnostics](findings/gnn-pathway-diagnostics.md).
+- **Validation**: Missing location covariates traced to 10 outlying-island clusters outside the mainland soil/population layers (and WorldClim at the southern Kermadecs), touching 116 species (`diagnostics/gnn_location_missingness_origin.py`). No indicator implemented.
+- **Update (manuscript and responses)**: Methods now describe the ten-nearest-relative graph, the environment spread/count message and the skip connection; the appendix states that hyperparameters were tuned on the earlier architecture and not re-tuned. Reviewer responses on graph construction, environmental contribution and representation acknowledge the changes (re-assessment pending).
+- **Open**: 20-seed benchmark of the revised GNN (new folder, baselines hard-linked); re-tuning on the new architecture. (Missing-covariate indicators: added in the entry above.) Results in `benchmark_results_gnn_holdout/` keep their provenance (earlier architecture).
+
+## 2026-12-02 — GNN pathway diagnostics
+
+- **Validation**: Diagnostics of the environment and phylogeny pathways (scripts in `diagnostics/`, report in [GNN pathway diagnostics](findings/gnn-pathway-diagnostics.md)). The phylogenetic species graph keeps all pairs below the median patristic distance (median degree 122 of 189), so neighbour means carry no trait signal and a test species keeps a median 1.4% attention weight on itself. In the trained env+phylo checkpoints (seed 42) zeroing the environment message changes nothing (0.572 vs 0.571 normalized MSE); the env-only model does use it (0.518 → 0.540). Analyses only; no model change.
+- **Fix (documentation)**: `models.GNN` builds two attention layers for `--num_layers 1` and 2. The tuned default is therefore a two-layer network; graph-and-model, the tuning page, TODO and the manuscript hyperparameter table (now "2; 128") no longer say "one layer". The code is unchanged.
+- **Open**: Candidate fixes (sparser k-nearest-relative graph, residual connection, mean+SD environment aggregation, missing-value indicators for locations, layer-count fix) are listed in the report, not implemented.
+
+## 2026-11-30 — Seedless manifest; aggregates and analysis over all seeds in the folder
+
+- **Update**: The benchmark manifest (schema 4) records the configuration only; `start_seed`/`n_seeds` were removed (`run_benchmark.build_manifest`, `manifest_matches` is plain equality). Invocations with the same configuration add seeds to the same directory, so a later 20-seed run in `benchmark_results_gnn_holdout/` extends the 5-seed one. Root-level aggregates and `bounds_order_summary.csv` now cover every complete seed directory (`seed_is_complete`); incomplete ones are logged and left out, and requested seeds must be complete.
+- **Update**: `analysis_utils.benchmark_seeds` lists the seed directories; `load_benchmark_predictions` leaves out (with a warning and `attrs['excluded_seeds']`) seeds that lack a model run present in other seeds, so baselines-only seeds are not mixed with seeds that have GNN results. The notebook status grid takes its seeds from the directories.
+- **Decision**: Migrated the manifest of `benchmark_results_gnn_holdout/` to schema 4 after checking that only the seed fields, the schema number and the `run_benchmark.py` hash differed from what the current code writes; the schema-3 file is kept as `manifest.schema3.json`. The running 5-seed process uses the older code in memory and is unaffected; the queued 20-seed invocation runs the new code.
+- **Validation**: 68 unit tests passed in the R environment, including new tests for seedless manifest matching, seed completeness and seed exclusion in the loader; the notebook test runs on synthetic results. No benchmark result was produced by this change.
+- **Fix / Open — OOM in the 5-seed run (2026-11-30).** The first invocation (`--parallel-seeds 2`, seeds 42–46, GPU 0) failed for seeds 42, 44, 45 and 46: CUDA out of memory while two of our training processes (~18 GB each) shared the 47 GB GPU with another user's process (~19 GB). Their first GNN configuration (`env_phylo`) holds 1 of 5 folds and no merged result; only seed 43 progressed. The queued invocation (seeds 42–61, `--parallel-seeds 1`) reruns them; the experiment directory name is fixed, so the rerun overwrites the partial folders instead of adding a second one. No result from a failed job is used.
+- **Update — clean restart (2026-11-30, 11:36).** All jobs and the waiting screen session were stopped. Five partial GNN folders (seed 42, 44, 45, 46 `env_phylo`; seed 43 `no_env_no_phylo`) were deleted; seed 43's `env_phylo`, `env_only` and `phylo_only` results (complete, same configuration, produced before the interruption) were kept. A new invocation (`run_benchmark.py 20 --start-seed 42`, `--parallel-seeds 1`, GPU 0) runs in `screen` session `gnn_holdout`; its log is `benchmark_results_gnn_holdout_screen.log` (the crashed run's log is `benchmark_results_gnn_holdout.crashed_parallel2.log`). Baselines were not touched.
+- **Fix — incomplete first pass of the clean run (2026-11-30/12-02).** The 20-seed run finished with 13 GNN jobs failed by CUDA out of memory on GPU 0 (another user's process held ~19–31 GB), mostly in the explanation (Species IG) and refit stages: seeds 48–51, 53–56 `env_phylo`, 57 `phylo_only`, 58–61 `env_phylo`. The runner logged each failure, kept running the other seeds, and its wrapper reported exit status 0, so the failure was not visible at the end. Seeds 42–47, 52 and 57 (`env_phylo`, `env_only`) completed. The 13 partial folders were removed and the failed jobs rerun (`--parallel-seeds 1`, screen `gnn_holdout`, log `benchmark_results_gnn_holdout_screen.log`; the first pass log is `..._screen.run2.log`). Known gap: `run_benchmark.py` does not stop on a failed job, and a non-zero exit is not propagated.
+- **Fix — duplicate run (2026-12-02).** Two identical 20-seed invocations ran on the same folder (one started from a copied command), writing the same experiment folders. Both were stopped; partial GNN folders were deleted. Seeds 42–52 were complete and kept. The remaining jobs were split: `run_benchmark.py 16 --start-seed 42` on GPU 0 (session `gnn_A`, log `benchmark_results_gnn_holdout_gpu0_seeds42-57.log`) and `run_benchmark.py 4 --start-seed 58` on GPU 1 (session `gnn_B`, log `benchmark_results_gnn_holdout_gpu1_seeds58-61.log`). A first attempt put the second run on GPU 0 by mistake; it was restarted with `CUDA_VISIBLE_DEVICES=1` set on the training command. Seed 53 `phylo_only` failed with `Interrupted system call` (during the stop) and is not retried by the runner; it must be rerun afterwards.
+- **Open**: Older folders (`benchmark_results/`, `benchmark_results_v2/`) keep schema-3 manifests and are not accepted for resuming by the current runner.
+
+## 2026-11-30 — Manuscript audit against the revised GNN protocol
+
+- **Fix**: Corrected the manuscript training mask from 15% to 10% and its objective from masked plus visible loss to masked-only Huber loss. Confirmed the hyperparameter table against `train.py` and winning trial 55 in the tuning database.
+- **Update**: Distinguished the single 20% species holdout in each GNN tuning fold from the ML five-fold search, disclosed same-cohort selection and fixed ML settings, clarified shared-location preprocessing and pooled out-of-fold metrics, and marked the historical 60-seed results, figures and biological interpretations for regeneration. No numerical results or biological conclusions were replaced with unproduced findings.
+- **Update**: Synchronized [training and masking](methodology/training-and-masking.md), corrected reference-trial history in [tuning and refit](methodology/gnn-tuning-and-refit.md), annotated `TODO`, and corrected the fixed-ML-selection statements in the R2.2/R4.7 [reviewer responses](updates/reviewer-responses.md). Checked graph-and-model, benchmark-protocol, analysis-conventions, metrics-and-aggregation, ML-baseline documentation and README; no command or requirement changes were needed.
+- **Validation**: The SQLite study contains 55 completed and 10 pruned trials; its winning parameters and score agree with the YAML export, whose completed count is stale (54). LaTeX is unavailable; manuscript checks are static only. The full unit suite passed in the documented R environment (cache redirected to `/tmp` after the sandbox blocked the default micromamba lockfile); LaTeX environments balance, all references resolve, and diff whitespace checks pass.
+- **Open**: New benchmark performance and biological interpretations still require completed runs and regenerated analyses. The code's `tune_gnn.py` module description and `--selection_only` help still describe the old validation-cell-only objective; executable code was left unchanged in this manuscript audit.
+
+## 2026-11-30 — Held-out-species GNN tuning, new default and 5-seed rerun
+
+- **Update**: `train.py --tuning_objective species_holdout` (default for `--selection_only`): holds out 20% of the outer-training species, fits on the rest with the same selection and refit, hides each trait group of the held-out species and returns the normalized MSE, as the ML inner CV does. `tune_gnn.py` defaults to it (`--objective`), scores the original defaults and the first-search winner as references, and fixes its launcher to let several queued trials be taken one by one.
+- **Decision**: Trial 55 of `results/gnn_tuning_holdout/` (score 0.608; original defaults 0.692; first-search winner 0.832) is the train.py default: hidden 128, 1 layer, dropout 0.1, learning rate 4.08e-4, weight decay 0, training mask 0.10, visible weight 0.0. The first-search winner was worse than the old GNN on the benchmark (see [tuning](methodology/gnn-tuning-and-refit.md)), so it is not the default.
+- **Update**: Analysis notebooks and `analysis_utils.DEFAULT_RESULTS_DIR` / `benchmark_analysis.DEFAULT_RESULTS_DIR` now point to `benchmark_results_gnn_holdout/`. Paper validation section and hyperparameter table updated (uncommitted).
+- **Validation**: Smoke test (20 epochs, one fold) for both objectives; full suite (64 tests) passed in the R environment. Tuning run: 65 trials (55 complete, 10 pruned).
+- **Update**: `benchmark_results_gnn_holdout/` now also has hard-linked baselines for seeds 47–61 (all 20 seeds, 21 baseline folders each, linked by hand).
+- **Open**: 5-seed benchmark (seeds 42–46) started in `benchmark_results_gnn_holdout/` with baselines hard-linked by hand; GNN results pending. Seeds 47–61 not run. Until it finishes, no benchmark result is reported for this configuration.
+
+## 2026-11-29 — GNN-only reruns by manual hard-linking
+
+- **Decision**: `run_benchmark.py --reuse-baselines-from` (added 2026-11-27) was removed at the user's request; GNN-only reruns hard-link earlier baselines into a fresh directory by hand. `tests/test_reuse_baselines.py` removed. `benchmark_results_v2/` was started with the option; its `reused_baselines.json` records the source (`benchmark_results/`), but its rewritten manifest does not. See [benchmark protocol](experiments/benchmark-protocol.md).
+- **Open**: In `benchmark_results_v2/` (seeds 42–46, 50, 51 complete for both versions, 182 common species), the tuned and refitted GNN is worse than the previous GNN on the stipe outputs of the full and phylogeny-only configurations (6–7 of 7 seeds). One seed-51 Alt min prediction (5,645 m) explodes. The tuning objective (random cells, normalized scale) differs from the ML inner CV (held-out species with the target hidden); see [tuning and refit](methodology/gnn-tuning-and-refit.md).
+
+## 2026-11-28
+
+- **Update**: Removed the optional baseline-reuse command and its tests. The benchmark now permits an interval contained in an existing manifest’s seed range, retaining that manifest and aggregating only the requested seeds. Updated the prepared directory’s runner hash before any GNN runs.
+- **Validation**: All 64 unit tests passed in the R environment. A functional check using `uv run --frozen` accepted the prepared manifest for seeds 42–44, validated their existing baselines and stopped before the first GNN job; no GNN training was run.
+
+- **Update**: Prepared `benchmark_results_v2` with hard-linked baseline artifacts and fixed hyperparameters from `benchmark_results` for seeds 42–61; preserved the source manifest hash and code hashes in `reused_baselines.json`, and generated a current manifest for ordinary resumption. No GNN artifacts were copied or trained.
+- **Validation**: Checked compatibility with JSON-normalized configuration values, confirmed the ordinary invocation accepts the manifest and input markers, and checked every seed reaches its first GNN job after validating baseline artifacts and original-scale finite predictions. The then-existing reuse option had a list/tuple comparison defect; it was subsequently removed.
+
+## 2026-11-27 — Reuse baselines in a GNN-only benchmark rerun
+
+- **Update**: Merged branch `gnn-tuning-refit` into master. `run_benchmark.py --reuse-baselines-from <dir>` hard-links earlier baseline results into a fresh output directory after checking that manifest, data fingerprints, occlusion, fixed hyperparameters and all non-GNN source hashes match (`train.py` and `run_benchmark.py` may differ). Provenance is recorded in the manifest and `reused_baselines.json`. See [benchmark protocol](experiments/benchmark-protocol.md) and the README.
+- **Validation**: New `tests/test_reuse_baselines.py` (GNN-only code change accepted and only baselines linked; changed baseline code, hyperparameters, data or out-of-range seeds refused without writing). Dry validation against `benchmark_results/` (seeds 42–61) passed. The full suite (65 tests) passed in the R environment. The rerun itself has not been started.
+
 ## 2026-11-27 — Joint GNN tuning and outer-training refit
 
 - **Decision**: The GNN is tuned as one configuration for all traits (it is a single multi-trait imputer); no per-trait configurations and no ensembles.
@@ -7,6 +157,15 @@
 - **Validation**: Unit tests for the refit defaults, the learning-rate schedule and the search space. Tuning run: 65 trials (46 complete, 19 pruned); best mean inner-validation loss 0.2153 against 0.2285 for the previous defaults. This is a validation-loss selection only.
 - **Open**: The benchmark has not been rerun with the tuned configuration and refit; earlier GNN results keep the previous defaults. The selection is not fully nested (same limitation as the ML hyperparameters), and conformal coverage of the refitted model is approximate.
 
+## 2026-11-27 — Benchmark table styling
+
+- **Update**: Highlight the two lowest mean errors in original-unit and mean ± SD notebook tables, ranking unrounded means and excluding missing values.
+- **Validation**: Notebook analysis regression and full unit suite run in the R environment.
+
+## 2026-11-27 — Skip incomplete analysis runs
+
+- **Update**: Prediction and benchmark metric loaders warn and skip individual model runs missing folds or required fold files. Prediction loading still fails if no complete run remains; consistency checks remain in force.
+- **Validation**: All 59 tests passed in the documented R environment with the cache redirected to /tmp; regression coverage includes a missing fold artifact alongside a complete run.
 
 ## 2026-11-26 — Fixed ML hyperparameters
 

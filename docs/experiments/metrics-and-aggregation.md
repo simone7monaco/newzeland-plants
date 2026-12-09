@@ -24,6 +24,8 @@ Comparisons against baselines are restricted to the cells common to all compared
 
 Per-fold GNN and baseline metric functions now use float64 inputs and scaled RMSE/MAE, and reject nonfinite evaluated inputs or error results before saving metrics. This prevents float32 squaring from turning finite errors into infinite RMSE; see [prediction safeguards](../methodology/prediction-safeguards.md).
 
+**Cutoff and robust scale.** Notebook metrics are computed on predictions capped at twice the fold's training maximum and add `NRMSE_IQR_robust` for degenerate denominators; see [analysis conventions](analysis-conventions.md).
+
 ## Historical aggregation
 
 For one trait, bound, model and fold, RMSE was calculated on observed evaluated cells in the original scale. `benchmark_analysis.py` derives the IQR from all observed workbook values of that trait and bound, not from each outer-training fold, then computes `NRMSE-IQR = RMSE / IQR`. A zero IQR produces a missing normalized metric. This path is still used by `ablation_extractor.py` to build `results_ablation.parquet` for the GNN ablation notebook.

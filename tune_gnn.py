@@ -54,6 +54,28 @@ CURRENT_DEFAULTS = {
     'weight_decay': 0.0, 'mask_ratio': 0.15, 'visible_loss_weight': 0.2,
 }
 
+# Selected by the first search (validation_cells objective, 2026-11-27).
+FIRST_SEARCH_BEST = {
+    'hidden_channels': 256, 'num_layers': 2, 'dropout': 0.1, 'lr': 0.009410218921736751,
+    'weight_decay': 0.0, 'mask_ratio': 0.25, 'visible_loss_weight': 0.1,
+}
+# Selected by the species-holdout search (2026-11-29, trial 55): the benchmark configuration.
+HOLDOUT_SEARCH_BEST = {
+    # Searched as num_layers=1, which built two attention layers before the
+    # 2026-12-02 fix; num_layers=2 is the same network under the fixed meaning.
+    'hidden_channels': 128, 'num_layers': 2, 'dropout': 0.1, 'lr': 0.0004078395869266273,
+    'weight_decay': 0.0, 'mask_ratio': 0.10, 'visible_loss_weight': 0.0,
+}
+# Selected by the 2026-12-02 search on the revised architecture (k-nearest graph, skip
+# connection, environment spread, missingness indicators): trial 37, results/gnn_tuning_v2.
+# Confirmed against the five next-best trials and the previous default on split seeds 101-105
+# (diagnostics/gnn_candidate_reeval.py, 2026-12-03): best mean loss, 0.484.
+SELECTED = {
+    'hidden_channels': 128, 'num_layers': 1, 'dropout': 0.1, 'lr': 0.0015030391980482283,
+    'weight_decay': 0.0, 'mask_ratio': 0.10, 'visible_loss_weight': 0.1,
+}
+REFERENCE_CONFIGURATIONS = (CURRENT_DEFAULTS, FIRST_SEARCH_BEST, HOLDOUT_SEARCH_BEST)
+
 
 def sample(trial: optuna.Trial) -> dict:
     params = {}
@@ -83,6 +105,9 @@ def get_args(argv=None):
     parser.add_argument('--use-phylo-features', default='true')
     parser.add_argument('--occlusion-protocol', default='paired', choices=['paired', 'individual'])
     parser.add_argument('--split-strategy', default='random')
+    parser.add_argument('--objective', default='species_holdout', choices=['species_holdout', 'validation_cells'],
+                        help='species_holdout (default): held-out inner species with each trait group hidden, as the '
+                             'ML inner CV; validation_cells: best loss on random inner-validation cells')
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--worker-index', type=int, default=0, help=argparse.SUPPRESS)
     return parser.parse_args(argv)
@@ -100,7 +125,7 @@ def create_study(args, load_only: bool = False) -> optuna.Study:
     if load_only:
         return optuna.load_study(study_name=args.study_name, storage=storage, sampler=sampler, pruner=pruner)
     return optuna.create_study(study_name=args.study_name, storage=storage, sampler=sampler, pruner=pruner,
-                               direction='minimize', load_if_exists=True)
+                               direction='minimize', load_if_exists=False)
 
 
 def objective(trial: optuna.Trial, args) -> float:
@@ -115,7 +140,7 @@ def objective(trial: optuna.Trial, args) -> float:
             '--split_strategy', args.split_strategy,
             '--use_env_features', args.use_env_features, '--use_phylo_features', args.use_phylo_features,
             '--occlusion_protocol', args.occlusion_protocol,
-            '--selection_only', 'true', '--compute_xai', 'false', '--save_model', 'false',
+            '--selection_only', 'true', '--tuning_objective', args.objective, '--compute_xai', 'false', '--save_model', 'false',
             '--output_dir', str(args.output_dir / 'trials' / f'trial_{trial.number}'),
         ])
         for name, value in params.items():
@@ -156,7 +181,7 @@ def export(args, study: optuna.Study) -> None:
         'epochs': args.epochs,
         'inputs': {'use_env_features': args.use_env_features, 'use_phylo_features': args.use_phylo_features},
         'occlusion_protocol': args.occlusion_protocol,
-        'objective': 'mean over folds of the best inner-validation loss (normalized per-trait Huber, all traits jointly)',
+        'objective': args.objective,
         'n_complete': len(complete),
         'n_pruned': sum(t.state == optuna.trial.TrialState.PRUNED for t in study.trials),
         'best_trial': best.number,
@@ -165,6 +190,10 @@ def export(args, study: optuna.Study) -> None:
         'best_fold_losses': {k: v for k, v in best.user_attrs.items()},
         'previous_defaults': CURRENT_DEFAULTS,
         'previous_defaults_value': baseline.value if baseline is not None else None,
+        'first_search_best': FIRST_SEARCH_BEST,
+        'first_search_best_value': next((t.value for t in complete if t.params == FIRST_SEARCH_BEST), None),
+        'holdout_search_best': HOLDOUT_SEARCH_BEST,
+        'holdout_search_best_value': next((t.value for t in complete if t.params == HOLDOUT_SEARCH_BEST), None),
     }
     with open(args.output_dir / 'best_params.yaml', 'w') as handle:
         yaml.safe_dump(summary, handle, sort_keys=False)
@@ -179,23 +208,27 @@ def main() -> None:
         return
     study = create_study(args)
     alive = (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.WAITING, optuna.trial.TrialState.RUNNING)
-    if not any(t.params == CURRENT_DEFAULTS and t.state in alive for t in study.trials):
-        # Score the configuration in use, as a reference for the tuned one
-        # (again after a resume if its earlier attempt failed or was interrupted).
-        study.enqueue_trial(CURRENT_DEFAULTS)
+    for reference in REFERENCE_CONFIGURATIONS:
+        if not any(t.params == reference and t.state in alive for t in study.trials):
+            # Score the reference configurations first, as a yardstick for the tuned
+            # one (again after a resume if an earlier attempt failed or was interrupted).
+            study.enqueue_trial(reference)
     with open(args.output_dir / 'tuning_args.json', 'w') as handle:
         json.dump({k: str(v) for k, v in vars(args).items()}, handle, indent=2)
     env = dict(os.environ, OMP_NUM_THREADS=str(args.threads), MKL_NUM_THREADS=str(args.threads),
                OPENBLAS_NUM_THREADS='1')
     workers = []
+    def n_waiting():
+        return sum(t.state == optuna.trial.TrialState.WAITING for t in study.get_trials(deepcopy=False))
+
     for index in range(args.workers):
+        waiting_before = n_waiting()
         log = open(args.output_dir / f'worker_{index}.log', 'a')
         workers.append((subprocess.Popen([sys.executable, __file__, *sys.argv[1:], '--worker', '--worker-index', str(index)],
                                          stdout=log, stderr=subprocess.STDOUT, env=env), log))
         # SQLite storage can hand an enqueued trial to two workers that start
-        # together: let the first worker take any queued trial before the rest start.
-        while index == 0 and workers[0][0].poll() is None and any(
-                t.state == optuna.trial.TrialState.WAITING for t in study.get_trials(deepcopy=False)):
+        # together: while trials are queued, let each worker take one before the next starts.
+        while waiting_before and workers[-1][0].poll() is None and n_waiting() >= waiting_before:
             time.sleep(2)
     failed = False
     for process, log in workers:

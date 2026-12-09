@@ -74,6 +74,10 @@ class BenchmarkPipelineTests(unittest.TestCase):
                 pd.DataFrame([dict(trait='Spore', variable='min', n=1, RMSE=1.0,
                                    MAE=1.0, Pearson_r=0.5, Spearman_rho=0.5)]).to_csv(
                     fold / metric_name, index=False)
+                for k in range(1, 5):
+                    other = directory / f'fold_{k}'
+                    other.mkdir()
+                    (other / metric_name).write_text((fold / metric_name).read_text())
                 if gnn:
                     coverage.to_csv(directory / benchmark.TREE_COVERAGE_FILE, index=False)
                     pd.DataFrame({'species': ['fern_a'], 'Spore_min': [12.0],
@@ -114,9 +118,9 @@ class BenchmarkPipelineTests(unittest.TestCase):
 
             metrics = discover_benchmark_metric_rows(root)
             rf = metrics.loc[metrics.model.str.startswith('RANDOM_FOREST_')]
-            self.assertEqual(len(rf), 4)
+            self.assertEqual(len(rf), 20)
             self.assertEqual(set(rf.configuration_id), {'baseline', 'environment', 'phylogeny', 'full'})
-            self.assertEqual(len(metrics.loc[metrics.model.str.startswith('TRAINING_MEAN_')]), 4)
+            self.assertEqual(len(metrics.loc[metrics.model.str.startswith('TRAINING_MEAN_')]), 20)
 
 
     def test_normalized_long_predictions_are_rejected(self):

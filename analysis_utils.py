@@ -4,7 +4,7 @@ Single source of truth for how traits, bounds, input configurations and models
 are named and ordered in every notebook, table and figure, and for how
 benchmark predictions are loaded, checked and scored.
 
-Every check raises an exception instead of warning: an unknown model directory,
+Consistency checks raise an exception: an unknown model directory,
 an unexpected label, normalized predictions, mismatched folds or observed
 values, or a species set that differs from the expected tree coverage stop the
 analysis before a table can be produced.
@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import re
 import sys
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -32,7 +33,7 @@ from scipy import stats
 # ---------------------------------------------------------------------------
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-DEFAULT_RESULTS_DIR = PROJECT_ROOT / "benchmark_results"
+DEFAULT_RESULTS_DIR = PROJECT_ROOT / "benchmark_results_gnn_v2"
 DEFAULT_TRAITS_FILE = PROJECT_ROOT / "data" / "Ferns" / "FernTraits.xlsx"
 
 
@@ -310,6 +311,57 @@ TREE_COVERAGE_FILE = "ftol_mapping.csv"
 N_FOLDS = 5
 
 
+def load_location_missingness_sensitivity(results_dir: Path = DEFAULT_RESULTS_DIR) -> pd.DataFrame:
+    """Load complete five-fold sensitivity runs; absent historical exports are not zeros.
+
+    Configurations/seeds are reported individually, not silently paired. Partial
+    runs, duplicate cells, unknown labels and invalid values are errors.
+    """
+    runs = Path(results_dir) / 'runs'
+    if not runs.is_dir():
+        raise AnalysisConsistencyError(f'No benchmark runs directory: {runs}')
+    filename = 'location_missingness_sensitivity.csv'
+    experiments = sorted({p.parent.parent for p in runs.glob(f'seed_*/gnn/*/*/fold_*/{filename}')})
+    frames = []
+    for experiment in experiments:
+        config = parse_gnn_dir(experiment.parent.name).configuration_id
+        if not CONFIGURATION_INPUTS[config][0]:
+            raise AnalysisConsistencyError(f'Sensitivity export in a no-environment run: {experiment}')
+        match = re.fullmatch(r'seed_(\d+)', experiment.parents[2].name)
+        if match is None:
+            raise AnalysisConsistencyError(f'Invalid seed directory: {experiment}')
+        for fold in range(N_FOLDS):
+            path = experiment / f'fold_{fold}' / filename
+            if not path.is_file():
+                raise AnalysisConsistencyError(f'Incomplete sensitivity run: missing {path}')
+            frame = pd.read_csv(path)
+            required = {'species', 'trait', 'variable', 'scale', 'observed', 'predicted_reference',
+                        'predicted_flags_off', 'prediction_change', 'absolute_prediction_change',
+                        'absolute_error_change', 'directly_exposed'}
+            if not required.issubset(frame.columns) or frame.empty:
+                raise AnalysisConsistencyError(f'Invalid sensitivity schema or empty export: {path}')
+            require_known(frame.trait, TRAIT_ORDER, 'trait')
+            require_known(frame.variable, BOUND_ORDER, 'bound')
+            numeric = ['observed', 'predicted_reference', 'predicted_flags_off', 'prediction_change',
+                       'absolute_prediction_change', 'absolute_error_change']
+            if (not frame.scale.eq('original').all() or not np.isfinite(frame[numeric].to_numpy(dtype=float)).all()
+                    or not frame.directly_exposed.isin([True, False]).all()):
+                raise AnalysisConsistencyError(f'Invalid sensitivity scale, exposure or values: {path}')
+            delta = frame.predicted_flags_off - frame.predicted_reference
+            error_delta = (frame.predicted_flags_off - frame.observed).abs() - (frame.predicted_reference - frame.observed).abs()
+            for column, expected in [('prediction_change', delta), ('absolute_prediction_change', delta.abs()),
+                                     ('absolute_error_change', error_delta)]:
+                if not np.allclose(frame[column], expected):
+                    raise AnalysisConsistencyError(f'Inconsistent {column}: {path}')
+            frames.append(frame.assign(seed=int(match[1]), fold=fold, configuration_id=config))
+    if not frames:
+        return pd.DataFrame()
+    result = pd.concat(frames, ignore_index=True)
+    if result.duplicated(['seed', 'configuration_id', 'species', 'trait', 'variable']).any():
+        raise AnalysisConsistencyError('Duplicate sensitivity cells across folds or experiments.')
+    return order_frame(result)
+
+
 def _read_long(fold_dir: Path) -> pd.DataFrame:
     path = fold_dir / LONG_FILE
     if not path.is_file():
@@ -320,10 +372,20 @@ def _read_long(fold_dir: Path) -> pd.DataFrame:
     return pd.read_csv(path)
 
 
-def _read_run(model_dir: Path, run: ModelRun, seed: int) -> pd.DataFrame:
-    fold_dirs = sorted(path for path in model_dir.glob("fold_*") if path.is_dir())
-    if [d.name for d in fold_dirs] != [f"fold_{k}" for k in range(N_FOLDS)]:
-        raise AnalysisConsistencyError(f"{model_dir} has folds {[d.name for d in fold_dirs]}, expected {N_FOLDS}.")
+def complete_folds(model_dir: Path, filename: str) -> bool:
+    """Warn and skip runs without all five required fold artifacts."""
+    expected = {f"fold_{k}" for k in range(N_FOLDS)}
+    actual = {p.name for p in model_dir.glob("fold_*") if p.is_dir()}
+    if actual != expected or any(not (model_dir / fold / filename).is_file() for fold in expected):
+        warnings.warn(f"Skipping incomplete run {model_dir}: expected {N_FOLDS} folds with {filename}; found {sorted(actual)}.", UserWarning, stacklevel=2)
+        return False
+    return True
+
+
+def _read_run(model_dir: Path, run: ModelRun, seed: int) -> pd.DataFrame | None:
+    if not complete_folds(model_dir, LONG_FILE):
+        return None
+    fold_dirs = [model_dir / f"fold_{k}" for k in range(N_FOLDS)]
     frame = pd.concat([_read_long(d) for d in fold_dirs], ignore_index=True)
     frame.insert(0, "seed", seed)
     frame.insert(1, "model", run.model)
@@ -331,6 +393,29 @@ def _read_run(model_dir: Path, run: ModelRun, seed: int) -> pd.DataFrame:
     frame.insert(3, "model_label", run.label)
     frame.insert(4, "run_dir", model_dir.name)
     return frame
+
+
+def benchmark_seeds(results_dir: Path = DEFAULT_RESULTS_DIR) -> list[int]:
+    """Seeds present in a run_benchmark.py output directory (the manifest holds the configuration, not the seeds)."""
+    runs_dir = Path(results_dir) / "runs"
+    return sorted(int(p.name.split("_")[1]) for p in runs_dir.glob("seed_*") if p.is_dir() and p.name.split("_")[1].isdigit())
+
+
+def keep_seeds_with_all_runs(frames: list[pd.DataFrame]) -> tuple[list[pd.DataFrame], dict[int, list[str]]]:
+    """Keep only seeds that have every model run found in any seed.
+
+    All seeds in a directory share one configuration (enforced by the manifest), so a seed that lacks a run
+    other seeds have (still running, failed or not yet started) would bias seed-averaged comparisons.
+    Returns the kept frames and, per excluded seed, its missing run directories.
+    """
+    runs_by_seed: dict[int, set[str]] = {}
+    for frame in frames:
+        runs_by_seed.setdefault(int(frame["seed"].iloc[0]), set()).add(str(frame["run_dir"].iloc[0]))
+    expected = set().union(*runs_by_seed.values())
+    excluded = {seed: sorted(expected - runs) for seed, runs in sorted(runs_by_seed.items()) if runs != expected}
+    if len(excluded) == len(runs_by_seed):
+        raise AnalysisConsistencyError(f"No seed has all {len(expected)} model runs: missing per seed {excluded}")
+    return [f for f in frames if int(f["seed"].iloc[0]) not in excluded], excluded
 
 
 def load_benchmark_predictions(results_dir: Path = DEFAULT_RESULTS_DIR, *, include_gnn: bool = True,
@@ -350,18 +435,29 @@ def load_benchmark_predictions(results_dir: Path = DEFAULT_RESULTS_DIR, *, inclu
             raise AnalysisConsistencyError(f"Unexpected directory in runs/: {seed_dir.name}")
         seed = int(match.group(1))
         if include_baselines:
-            for model_dir in sorted(p for p in (seed_dir / "baselines").iterdir() if p.is_dir()):
+            for model_dir in sorted(p for p in (seed_dir / "baselines").glob("*") if p.is_dir()):
                 frames.append(_read_run(model_dir, parse_baseline_dir(model_dir.name), seed))
         if include_gnn:
-            for combination_dir in sorted(p for p in (seed_dir / "gnn").iterdir() if p.is_dir()):
+            for combination_dir in sorted(p for p in (seed_dir / "gnn").glob("*") if p.is_dir()):
                 run = parse_gnn_dir(combination_dir.name)
                 experiment_dirs = [p for p in combination_dir.iterdir() if p.is_dir()]
+                if not experiment_dirs:
+                    warnings.warn(f"Skipping incomplete run {combination_dir}: no experiment directory.", UserWarning, stacklevel=2)
+                    continue
                 if len(experiment_dirs) != 1:
                     raise AnalysisConsistencyError(f"Expected one GNN experiment below {combination_dir}, found {experiment_dirs}")
                 frames.append(_read_run(experiment_dirs[0], run, seed))
+    frames = [frame for frame in frames if frame is not None]
     if not frames:
         raise AnalysisConsistencyError(f"No predictions found below {runs_dir}")
+    frames, excluded = keep_seeds_with_all_runs(frames)
+    if excluded:
+        warnings.warn(
+            "Seeds left out because they lack model runs present in other seeds (incomplete or not yet run): "
+            + "; ".join(f"seed {seed} lacks {len(missing)} runs" for seed, missing in excluded.items()),
+            UserWarning, stacklevel=2)
     predictions = pd.concat(frames, ignore_index=True)
+    predictions.attrs["excluded_seeds"] = excluded
     check_predictions(predictions, allow_nonfinite=allow_nonfinite)
     return predictions
 
@@ -493,8 +589,67 @@ def baseline_comparison_cells(predictions: pd.DataFrame, coverage: pd.DataFrame 
 
 
 # ---------------------------------------------------------------------------
+# Evaluation-level cutoff (numerical stability; analysis only)
+# ---------------------------------------------------------------------------
+
+EVALUATION_CUTOFF_FACTOR = 2.0
+
+
+def apply_evaluation_cutoff(predictions: pd.DataFrame, run_keys=("seed", "run_dir"),
+                            factor: float = EVALUATION_CUTOFF_FACTOR) -> pd.DataFrame:
+    """Cap every prediction at ``factor`` (default 2) times the largest value observed in the training species of its fold.
+
+    The Yeo-Johnson inverse used at prediction time can return finite but absurd values
+    (e.g. 1e13 m for an altitude); ``prediction_bounds.bounded_inverse`` only intervenes for
+    non-finite ones. This cutoff is applied at evaluation, to the saved original-scale
+    predictions of *every* model alike, and changes neither training nor the exports: for each
+    run, fold, trait and bound the cap is ``factor`` times the maximum observed value of the species
+    that are not in that fold (the outer-training species, taken from the run's own rows). Lower values are
+    untouched (nonnegativity is already enforced upstream). ``predicted_raw`` keeps the saved
+    prediction; ``cutoff_applied`` and ``cutoff_value`` document the intervention. Call it on the
+    full table, before restricting to common species, so the cap uses all training species.
+    """
+    keys = [*run_keys, "trait", "variable"]
+    needed = {*keys, "fold", "observed", "predicted"}
+    if needed - set(predictions.columns):
+        raise AnalysisConsistencyError(f"apply_evaluation_cutoff needs columns {sorted(needed - set(predictions.columns))}")
+    out = predictions.copy()
+    obs = out["observed"].where(out["observed"].notna())
+    # max over all folds, and max over the cell's own fold -> the training max is the max of the others
+    folds = sorted(out["fold"].unique())
+    cap = pd.Series(np.nan, index=out.index, dtype=float)
+    for fold in folds:
+        in_fold = out["fold"] == fold
+        train_max = obs.where(~in_fold).groupby([out[k] for k in keys]).max().rename("cap").reset_index()
+        merged = out.loc[in_fold, keys].merge(train_max, on=keys, how="left")
+        cap.loc[in_fold] = factor * merged["cap"].to_numpy()
+    out["predicted_raw"] = out["predicted"]
+    out["cutoff_value"] = cap
+    pred = out["predicted"].to_numpy(dtype=float)
+    over = np.isfinite(pred) & cap.notna().to_numpy() & (pred > cap.to_numpy())
+    out["cutoff_applied"] = over
+    out["predicted"] = np.where(over, cap.to_numpy(), pred)
+    out.attrs["cutoff_rule"] = f"prediction <= {factor:g} x maximum observed value of the fold's outer-training species"
+    return out
+
+
+def cutoff_summary(cells: pd.DataFrame, group=("model", "configuration_id", "trait", "variable")) -> pd.DataFrame:
+    """Evaluated cells changed by the cutoff, per model run family and output, with the largest raw/cap ratio."""
+    if "cutoff_applied" not in cells.columns:
+        raise AnalysisConsistencyError("Apply apply_evaluation_cutoff first.")
+    work = cells.assign(ratio=cells["predicted_raw"] / cells["cutoff_value"])
+    summary = (work.groupby(list(group), observed=True)
+               .agg(n_cells=("predicted", "size"), n_capped=("cutoff_applied", "sum"), max_ratio=("ratio", "max"))
+               .reset_index())
+    return summary[summary["n_capped"] > 0].sort_values("n_capped", ascending=False).reset_index(drop=True)
+
+
+# ---------------------------------------------------------------------------
 # Global (fold-pooled) metrics
 # ---------------------------------------------------------------------------
+
+DEGENERATE_IQR_FRACTION = 0.10
+
 
 def cohort_scales(predictions: pd.DataFrame) -> pd.DataFrame:
     """IQR and range of each output over all observed analytical cells (one value per species).
@@ -510,6 +665,12 @@ def cohort_scales(predictions: pd.DataFrame) -> pd.DataFrame:
         trait_iqr=lambda v: float(v.quantile(0.75) - v.quantile(0.25)),
         trait_range=lambda v: float(v.max() - v.min()),
     ).reset_index()
+    # IQR of the pooled minimum and maximum values of a trait (same unit for both bounds).
+    pooled = observed.groupby("trait")["observed"].agg(trait_iqr_pooled=lambda v: float(v.quantile(0.75) - v.quantile(0.25)))
+    scales = scales.merge(pooled.reset_index(), on="trait", how="left")
+    # A bound whose own IQR is a small fraction of the pooled one (e.g. altitude minimum: 59% of
+    # taxa start at 0 m, IQR 10 m against 900 m pooled) gives an unstable NRMSE-IQR denominator.
+    scales["degenerate_iqr"] = scales["trait_iqr"] < DEGENERATE_IQR_FRACTION * scales["trait_iqr_pooled"]
     return scales
 
 
@@ -543,6 +704,11 @@ def global_metrics(cells: pd.DataFrame, scales: pd.DataFrame,
     iqr = metrics["trait_iqr"].where(metrics["trait_iqr"] > 0)
     metrics["NRMSE_IQR"] = metrics["RMSE"] / iqr
     metrics["NMAE_IQR"] = metrics["MAE"] / iqr
+    # Robust variant: the pooled min/max IQR replaces the own IQR for outputs flagged degenerate
+    # (see cohort_scales); identical to NRMSE_IQR everywhere else.
+    robust = metrics["trait_iqr"].where(~metrics["degenerate_iqr"], metrics["trait_iqr_pooled"])
+    metrics["NRMSE_IQR_robust"] = metrics["RMSE"] / robust.where(robust > 0)
+    metrics["NMAE_IQR_robust"] = metrics["MAE"] / robust.where(robust > 0)
     metrics["NRMSE_range"] = metrics["RMSE"] / metrics["trait_range"].where(metrics["trait_range"] > 0)
     return order_frame(metrics)
 
