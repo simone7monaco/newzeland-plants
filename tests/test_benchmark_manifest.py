@@ -55,5 +55,27 @@ class SeedCompletenessTests(unittest.TestCase):
             self.assertFalse(rb.seed_is_complete(baselines_only, FILES[0], FILES))
 
 
+class ExecutionOrderTests(unittest.TestCase):
+    def test_each_configuration_runs_gnn_before_its_baselines_env_phylo_first(self):
+        import argparse
+        from pathlib import Path as _Path
+        calls = []
+        original = (rb.run_gnn_job, rb.run_baseline_jobs)
+        rb.run_gnn_job = lambda seed, args, shared, seed_dir, env, phylo, name: calls.append(('gnn', name))
+        rb.run_baseline_jobs = lambda seed, args, shared, baseline_dir, env, phylo, name: calls.append(('baselines', name))
+        try:
+            class Progress:
+                def set_postfix_str(self, *a, **k): pass
+                def update(self, *a, **k): pass
+            args = argparse.Namespace(_runs_dir=_Path('unused'))
+            import threading
+            rb.run_seed(42, args, [], Progress(), threading.Lock())
+        finally:
+            rb.run_gnn_job, rb.run_baseline_jobs = original
+        expected = [(kind, name) for _, _, name in rb.FEATURE_COMBINATIONS for kind in ('gnn', 'baselines')]
+        self.assertEqual(calls, expected)
+        self.assertEqual(calls[:2], [('gnn', 'env_phylo'), ('baselines', 'env_phylo')])
+
+
 if __name__ == '__main__':
     unittest.main()

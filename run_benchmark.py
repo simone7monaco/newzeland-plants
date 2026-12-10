@@ -289,8 +289,78 @@ def collect_bounds_order(seed: int, combination: str, model: str, model_dir: Pat
     return table
 
 
+def run_gnn_job(seed: int, args: argparse.Namespace, shared_args: list[str], seed_dir: Path,
+                use_env: bool, use_phylo: bool, combination_name: str) -> None:
+    """Train (or reuse) the GNN for one feature combination of one seed and validate its outputs."""
+    gnn_dir = seed_dir / "gnn" / combination_name
+    gnn_results = sorted(gnn_dir.glob(f"*/{args.result_file}"))
+    if not gnn_results:
+        run(r_environment_command([
+            sys.executable, "train.py", *shared_args,
+            "--use_env_features", str(use_env).lower(),
+            "--use_phylo_features", str(use_phylo).lower(),
+            "--occlusion_protocol", args.occlusion_protocol,
+            "--include_unobserved_species", str(args.include_unobserved_species).lower(),
+            "--compute_xai", "true", "--k", "-1", "--seed", str(seed),
+            "--output_dir", str(gnn_dir),
+        ]), label=f"GNN {combination_name} (seed {seed})")
+        gnn_results = sorted(gnn_dir.glob(f"*/{args.result_file}"))
+    if len(gnn_results) != 1:
+        raise FileNotFoundError(
+            f"Expected one GNN {args.result_file} below {gnn_dir}, found {len(gnn_results)}"
+        )
+    artifact_dir = gnn_results[0].parent
+    for filename in (*ATTRIBUTION_FILES, "predictions_min_all.parquet", "predictions_max_all.parquet",
+                     "predictions_original_all_folds.csv", TREE_COVERAGE_FILE):
+        if filename == "attributions_spatial_all.parquet" and not use_env:
+            continue
+        if not (artifact_dir / filename).is_file():
+            raise FileNotFoundError(f"GNN output file was not produced: {artifact_dir / filename}")
+    check_original_scale(artifact_dir)
+    log_bounds_order(artifact_dir, f"seed {seed} GNN {combination_name}")
+
+
+def run_baseline_jobs(seed: int, args: argparse.Namespace, shared_args: list[str], baseline_dir: Path,
+                      use_env: bool, use_phylo: bool, combination_name: str) -> None:
+    """Run (or reuse) the baselines of one feature combination of one seed and validate their outputs."""
+    models = BASELINES if not (use_env or use_phylo) else COVARIATE_BASELINES
+    baseline_results = find_baseline_results(
+        baseline_dir, models, args.result_file, use_env, use_phylo,
+    )
+    missing_baselines = tuple(model for model in models if model not in baseline_results)
+    if missing_baselines:
+        baseline_command = [
+            "uv", "run", "--frozen", "python", "r_baselines_fit.py", *shared_args,
+            "--baseline_models", ",".join(missing_baselines),
+            "--use_env_features", str(use_env).lower(),
+            "--use_phylo_features", str(use_phylo).lower(),
+            "--occlusion_protocol", args.occlusion_protocol,
+            "--include_unobserved_species", str(args.include_unobserved_species).lower(),
+            "--k", "-1", "--seed", str(seed), "--output_dir", str(baseline_dir),
+        ]
+        if args._fixed_file is not None:
+            baseline_command.extend(['--fixed_hyperparameters', str(args._fixed_file)])
+        run(r_environment_command(baseline_command),
+            label=f"Baselines {combination_name}: {', '.join(missing_baselines)} (seed {seed})")
+        baseline_results = find_baseline_results(
+            baseline_dir, models, args.result_file, use_env, use_phylo,
+        )
+    still_missing = tuple(model for model in models if model not in baseline_results)
+    if still_missing:
+        raise FileNotFoundError(f"Missing baselines {still_missing} for {combination_name} below {baseline_dir}")
+    if not (baseline_dir / TREE_COVERAGE_FILE).is_file():
+        raise FileNotFoundError(baseline_dir / TREE_COVERAGE_FILE)
+    for result in baseline_results.values():
+        for filename in ('predictions_min_all.parquet', 'predictions_max_all.parquet'):
+            if not result.with_name(filename).is_file():
+                raise FileNotFoundError(result.with_name(filename))
+        check_original_scale(result.parent)
+        log_bounds_order(result.parent, f"seed {seed} baseline {result.parent.name}")
+
+
 def run_seed(seed: int, args: argparse.Namespace, shared_args: list[str], progress, progress_lock) -> None:
-    """Run and validate every baseline and GNN configuration for one seed."""
+    """Run and validate one seed in the order: env+phylo (GNN, then baselines), then each other
+    input configuration in FEATURE_COMBINATIONS order (GNN, then baselines)."""
     seed_dir = args._runs_dir / f"seed_{seed}"
     baseline_dir = seed_dir / "baselines"
 
@@ -300,69 +370,10 @@ def run_seed(seed: int, args: argparse.Namespace, shared_args: list[str], progre
             progress.update()
 
     for use_env, use_phylo, combination_name in FEATURE_COMBINATIONS:
-        models = BASELINES if not (use_env or use_phylo) else COVARIATE_BASELINES
-        baseline_results = find_baseline_results(
-            baseline_dir, models, args.result_file, use_env, use_phylo,
-        )
-        missing_baselines = tuple(model for model in models if model not in baseline_results)
-        if missing_baselines:
-            baseline_command = [
-                "uv", "run", "--frozen", "python", "r_baselines_fit.py", *shared_args,
-                "--baseline_models", ",".join(missing_baselines),
-                "--use_env_features", str(use_env).lower(),
-                "--use_phylo_features", str(use_phylo).lower(),
-                "--occlusion_protocol", args.occlusion_protocol,
-                "--include_unobserved_species", str(args.include_unobserved_species).lower(),
-                "--k", "-1", "--seed", str(seed), "--output_dir", str(baseline_dir),
-            ]
-            if args._fixed_file is not None:
-                baseline_command.extend(['--fixed_hyperparameters', str(args._fixed_file)])
-            run(r_environment_command(baseline_command),
-                label=f"Baselines {combination_name}: {', '.join(missing_baselines)} (seed {seed})")
-            baseline_results = find_baseline_results(
-                baseline_dir, models, args.result_file, use_env, use_phylo,
-            )
-        still_missing = tuple(model for model in models if model not in baseline_results)
-        if still_missing:
-            raise FileNotFoundError(f"Missing baselines {still_missing} for {combination_name} below {baseline_dir}")
-        if not (baseline_dir / TREE_COVERAGE_FILE).is_file():
-            raise FileNotFoundError(baseline_dir / TREE_COVERAGE_FILE)
-        for result in baseline_results.values():
-            for filename in ('predictions_min_all.parquet', 'predictions_max_all.parquet'):
-                if not result.with_name(filename).is_file():
-                    raise FileNotFoundError(result.with_name(filename))
-            check_original_scale(result.parent)
-            log_bounds_order(result.parent, f"seed {seed} baseline {result.parent.name}")
+        run_gnn_job(seed, args, shared_args, seed_dir, use_env, use_phylo, combination_name)
+        update_progress(f"seed={seed} GNN {combination_name} complete")
+        run_baseline_jobs(seed, args, shared_args, baseline_dir, use_env, use_phylo, combination_name)
         update_progress(f"seed={seed} baselines {combination_name} complete")
-
-    for use_env, use_phylo, combination_name in FEATURE_COMBINATIONS:
-        gnn_dir = seed_dir / "gnn" / combination_name
-        gnn_results = sorted(gnn_dir.glob(f"*/{args.result_file}"))
-        if not gnn_results:
-            run(r_environment_command([
-                sys.executable, "train.py", *shared_args,
-                "--use_env_features", str(use_env).lower(),
-                "--use_phylo_features", str(use_phylo).lower(),
-                "--occlusion_protocol", args.occlusion_protocol,
-                "--include_unobserved_species", str(args.include_unobserved_species).lower(),
-                "--compute_xai", "true", "--k", "-1", "--seed", str(seed),
-                "--output_dir", str(gnn_dir),
-            ]), label=f"GNN {combination_name} (seed {seed})")
-            gnn_results = sorted(gnn_dir.glob(f"*/{args.result_file}"))
-        if len(gnn_results) != 1:
-            raise FileNotFoundError(
-                f"Expected one GNN {args.result_file} below {gnn_dir}, found {len(gnn_results)}"
-            )
-        artifact_dir = gnn_results[0].parent
-        for filename in (*ATTRIBUTION_FILES, "predictions_min_all.parquet", "predictions_max_all.parquet",
-                         "predictions_original_all_folds.csv", TREE_COVERAGE_FILE):
-            if filename == "attributions_spatial_all.parquet" and not use_env:
-                continue
-            if not (artifact_dir / filename).is_file():
-                raise FileNotFoundError(f"GNN output file was not produced: {artifact_dir / filename}")
-        check_original_scale(artifact_dir)
-        log_bounds_order(artifact_dir, f"seed {seed} GNN {combination_name}")
-        update_progress(f"seed={seed} {combination_name} complete")
 
 
 def main() -> None:

@@ -235,8 +235,16 @@ class NotebookTests(unittest.TestCase):
                 if cell["cell_type"] != "code":
                     continue
                 source = "".join(cell["source"]).replace("RESULTS_DIR = DEFAULT_RESULTS_DIR", f"RESULTS_DIR = Path({str(root)!r})")
+                if source.startswith("latex = table_to_overleaf("):
+                    continue
                 exec(compile(source, "notebook-01", "exec"), namespace)
-            self.assertIn("tab:performance_traits", namespace["latex"])
+                namespace["PAPER_ROOT"] = root  # the notebook writes the LaTeX table to PAPER_ROOT: never to the real Paper/
+            columns = pd.MultiIndex.from_product([au.MANUSCRIPT_TRAIT_ORDER, au.MANUSCRIPT_BOUND_ORDER])
+            table = pd.DataFrame([[2.0] * 12, [1.0] * 12], index=["Training mean", "PhyEnv-NN (environment + phylogeny)"], columns=columns)
+            latex = namespace["table_to_overleaf"](table, label="tab:performance_traits")
+            self.assertEqual((root / "performance_traits.tex").read_text(), latex)
+            self.assertIn(r"\awesomeModel  (ours) & \bfseries 1.000", latex)
+            self.assertIn(r"\itshape \underline{2.000}", latex)
             self.assertEqual(namespace["cells"].attrs["excluded_species"], sorted(ABSENT))
             self.assertEqual(namespace["status"].shape, (len(namespace["jobs"]), 1))
             self.assertEqual(int((namespace["status"] == 2).sum()), 2)  # the MICE env+phylo and GNN env_phylo jobs

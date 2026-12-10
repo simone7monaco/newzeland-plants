@@ -19,6 +19,7 @@ This bundle records what the paper describes, what the repository currently impl
 - [Metrics and aggregation](experiments/metrics-and-aggregation.md): evaluation, scales and summary statistics.
 - [Analysis conventions](experiments/analysis-conventions.md): canonical names, original-scale loading, common-species comparisons and consistency checks.
 - [Interpretation analyses](experiments/explainability-and-phylogeny.md): IG, error transitions and local analyses.
+- [Phylogenetic error structure](experiments/phylogenetic-error-structure.md): log-ratio GNN error deltas, Pagel's lambda, trait quantiles and BH-corrected LIPA, computed from the benchmark (notebook 04).
 - [Species and occlusion comparison](findings/species-occlusion-one-seed.md): one-seed factorial results and limits.
 - [Published benchmark findings](findings/benchmark.md): reported results, sources and limitations.
 - [GNN pathway diagnostics](findings/gnn-pathway-diagnostics.md): why the GNN ignores the environment and gains little from phylogeny (dense species graph), with candidate fixes.

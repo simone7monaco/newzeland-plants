@@ -1,5 +1,56 @@
 # Documentation update log
 
+## 2026-12-10 — Benchmark execution order and manifest refresh for seeds 92–141
+
+- **Update (code)**: `run_benchmark.run_seed` now runs, for each input configuration in `FEATURE_COMBINATIONS` order (env+phylo, env only, phylo only, no features), the GNN first and then that configuration's baselines. The GNN and baseline blocks are factored into `run_gnn_job` and `run_baseline_jobs`. Which models run in which block is unchanged (covariate baselines for the three configurations with features; deterministic and non-covariate baselines only in the no-features block), so the deterministic baselines now come last. Outputs and aggregation are unchanged.
+- **Fix (manifest)**: the runner refused `benchmark_results_gnn_v2/` because `manifest.json` differed in `python_packages` (`tabulate==0.10.0` added after the seeds 64–91 run) and in `code_sha256` of `run_benchmark.py`. The manifest was rewritten with `build_manifest()`; the old one is kept as `manifest.pre-reorder-2026-12-10.json`. Dataset fingerprints and the occlusion marker were checked and match. Page: [benchmark protocol](experiments/benchmark-protocol.md).
+- **Update (docs)**: the 50-seed extension is recorded as completed (seeds 42–91, "aggregating 50 complete seeds") instead of running.
+- **Validation**: `tests/test_benchmark_manifest.py` gains `ExecutionOrderTests`; the full suite passes (97 tests). Manifest gate and fingerprint gate checked by calling the runner's own functions. Not run: no new seeds have been benchmarked since the change.
+- **Run (started 2026-12-10 17:34)**: seeds 92–141 launched with `benchmark_results_gnn_v2/launch_seeds92-141.sh` on GPU 0, one seed at a time, screen `bench92`, log `benchmark_results_gnn_v2_seeds92-141.log`. Status: running; not yet validated.
+
+## 2026-12-10 — Clade strategy hidden in the grouped-splits appendix
+
+- **Update (notebook)**: `notebooks/03_appendix_grouped_splits.ipynb` shows only `random` and `genus` (`SHOW_CLADE = False`; contrasts and plots use `GROUPED`). Clade runs in `benchmark_results_grouped/clade/` are untouched. Page: [grouped splits](experiments/grouped-splits.md).
+- **Validation**: notebook re-executed end to end (seeds 42–61, complete under random and genus); no saved output mentions clade.
+
+## 2026-12-10 — Per-target attribution shares in the XAI heatmap
+
+- **Fix (notebook)**: `03_xai_benchmark_analysis.ipynb`, heatmap cell: `env_feature_target_heatmap` now plots each feature's share of total environmental |IG| per seed × species × target (averaged over species, then seeds) instead of mean absolute |IG|; feature columns ranked by mean share (`env_share_feature_summary`). Absolute |IG| depended on target output scale (Alt · max dominated) and seed 78 (and 83, 88) had attributions ~10–100× the others, which drove the seed mean (population density CI crossed zero).
+- **Update (manuscript)**: Attribution-analysis paragraphs and Fig. `pertarget_attributions` caption rewritten from the new shares (stale soil-pH numbers removed); cross-reference to the heatmap in the domain paragraph dropped. Regenerated `Paper/env_feature_target_heatmap.pdf`; re-executing the notebook also regenerated `Paper/env_domain_bubble_matrix.pdf` from the same 50-seed results (its manuscript numbers were not re-checked).
+- **Validation**: notebook executed end to end on seeds 42–91 (`benchmark_results_gnn_v2`) with outputs saved. Top shares: population density 4.84% (CI 4.58–5.11), elevation 4.83% (4.71–4.96), acid-soluble P 3.52%; uniform = 2.44% (41 features).
+- **Update (notebook)**: `SEED_AGG` (`mean`/`median`) in the config cell drives the across-seed aggregation of the heatmap and of `env_domain_bubble_matrix`; `summarise_seed_values` gains a `median` column. The bubble matrix was rebuilt on the same per-species shares (area = domain share, colour = per-feature share in %) instead of mean |IG| (seed-level shares of summed seed-mean |IG|). Manuscript domain paragraph and caption updated: climate 64%, soil 26%, elevation 5%, per-feature share elevation 4.8% > soil 2.6% > climate 2.2% (the earlier 68/21/3% and "elevation lowest" no longer hold).
+- **Validation**: both `SEED_AGG` values executed on seeds 42–91 without errors (median run only checked for completion; the saved notebook and Paper PDFs use `mean`). Median and mean domain shares differ by <0.2 pp.
+- **Fix (test)**: `NotebookTests.test_baseline_notebook_runs_on_synthetic_results` redirected a variable that notebook 01 no longer uses (`OVERLEAF_DIR`), so the notebook wrote the synthetic LaTeX table into the real `Paper/performance_traits.tex` and the test could not find it. It now overrides `PAPER_ROOT` with the temporary directory. Full suite: 96 tests OK; the real table is no longer touched.
+- **Open**: investigate seed 78's inflated attributions.
+
+## 2026-12-10 — Training-variability figure in notebook 04
+
+- **Update (code)**: `phylo_delta_analysis.seed_variability` (between-seed Spearman correlation and systematic share per slice) and `lambda_by_seed_count` (lambda of deltas averaged over random subsets of *k* seeds, fast bootstrap fit).
+- **Update (notebook)**: new section 2b of `04_lambda_plots.ipynb`, before the heatmap: per-species deltas across seeds and lambda vs number of averaged seeds (`figures/seed_variability_FertileFrond_min.pdf`), with tables; executed on seeds 42–91 with outputs saved.
+- **Validation**: new test (14 module tests OK; full suite 96 tests OK). Base → Phylo fertile-frond minimum: single-seed lambda 0.10 [0.00, 0.26] (median [5%, 95%]), 0.30 [0.24, 0.35] with 10 seeds, 0.34 with 50; between-seed Spearman 0.29. See [phylogenetic error structure](experiments/phylogenetic-error-structure.md#status).
+
+## 2026-12-10 — Seed-mean lambda and LIPA; 50-seed run
+
+- **Update (code)**: `phylo_delta_analysis.py` adds the `seed_mean` aggregation: delta averaged over seeds per species, one Pagel's lambda per slice (LRT p, seed-bootstrap 95% interval with 1,000 replicates, `Systematic_Share` = one-way random-effects ICC) and one LIPA test per species with BH within slice (`p_adj`) and across all tests (`p_adj_all`). `run_phylo_delta_analysis(aggregations=...)` caches each table separately in `metadata.json`.
+- **Update (notebook)**: `04_lambda_plots.ipynb` gains `AGGREGATION` (default `seed_mean`), `N_BOOT`, `LIPA_P_COLUMN` (`p_adj`/`p_adj_all`/`p_value`); heatmap shows lambda with its interval (or ± SD per seed) and is saved as `lambda_signal_{AGGREGATION}`; LIPA figures use `Is_Hit`. Executed on seeds 42–91 with outputs saved.
+- **Validation**: bootstrap fit equals the exact phytools-port fit on an ultrametricized tree; `SeedMeanTest` added (13 module tests OK); full suite 95 tests OK.
+- **Results (functional)**: see [phylogenetic error structure](experiments/phylogenetic-error-structure.md#status): 21/72 seed-mean lambda cells significant, all in phylogeny contrasts, max 0.35; Base → Env none; 68 BH-within-slice LIPA records, 0 across all tests.
+- **Decision (2026-12-10)**: LIPA multiple-testing family = BH within each contrast × trait × bound on the seed-mean test (`LIPA_P_COLUMN="p_adj"`, notebook default); `p_adj_all` kept as a sensitivity check (0 records).
+- **Open**: R4.9/R5.5 response text and manuscript figures not updated.
+
+## 2026-12-10 — Diagnostic: why Pagel's lambda dropped after the revision
+
+- **Validation (diagnostic)**: `diagnostics/phylo_delta_metric_decomposition.py` and `phylo_delta_seed_mean_checks.py` compare proportional, log-ratio and IQR-scaled deltas on four GNN generations (seeds 42–51). The historical high lambda (0.8–0.99 on fronds) is reproduced by the proportional delta on the *current* predictions and disappears with the log ratio on the *historical* predictions: it reflects the 1/observed denominator (lambda ≈ 1), as also shown by Base → Env. Per-seed deltas are mostly training noise (ICC 0.12–0.20); seed-mean lambda is 0.30–0.33 (p < 0.001) for Base → Phylo frond minima and 0 for Base → Env. Phylogeny's accuracy gain is intact in `benchmark_results_gnn_v2` (frond NRMSE-IQR −15 to −20%), concentrated on about ten species. Details in [phylogenetic error structure](experiments/phylogenetic-error-structure.md).
+- **Open**: decide whether lambda/LIPA should be computed on seed-mean deltas (not implemented in `phylo_delta_analysis.py`) and which multiple-testing family to use; manuscript and responses unchanged.
+
+## 2026-12-09 — Lambda, quantile and LIPA reanalysis computed from the benchmark (notebook 04)
+
+- **Update (code)**: new `phylo_delta_analysis.py` ports the collaborator's R scripts (`notebooks/colleague_scripts/`: delta computation, Pagel's lambda, quantiles, Moran's I) to Python and runs them on the benchmark runs via `analysis_utils.load_benchmark_predictions` (GNN only, evaluation cutoff applied) and the saved FTOL tree. Per-seed log error-ratio deltas for the six contrasts of the new `analysis_utils.CONFIGURATION_CONTRASTS`; lambda as `phytools::phylosig`; sextiles as `dplyr::ntile`; LIPA as `phylosignal::lipaMoran` (two-sided, 9,999 permutations, `proxTips` patristic weights) with the collaborator's quadrants and BH within each seed × contrast × trait × bound; seed-consistency summary with selectable p-value (BH or unadjusted) and threshold. Tables cached with metadata in `<results>/analysis_summaries/phylo_delta/`.
+- **Update (notebook)**: `04_lambda_plots.ipynb` computes or reloads these tables instead of reading hand-made CSVs; heatmap gains the Base → Phylo_Env row and the R script's `*` (λ significant in ≥ 50% of seeds); quantile bars and LIPA scatterplots now show the log error ratio; LIPA figures use `LIPA_P_COLUMN` (default BH) and `LIPA_THRESHOLD` (default 0.80) and are skipped when no species qualifies. Executed end to end with outputs saved (seeds 42–71).
+- **Deliberate differences from the R scripts**: current runs instead of `predictions_*_all.parquet` aggregates (20 seeds, no cutoff); the benchmark's reconstructed FTOL tree (with genus grafts) instead of `FTOL_pruned_original_species.tre`; one consistency rule for overview and scatterplots (R: BH/80% and unadjusted/70%); NumPy permutations (Monte Carlo differences only).
+- **Validation**: on five real slices lambda, logL, logL0 and p match phytools 2.5.2 to six decimals; vcv, weights, local I, quadrants, ntile and BH match ape/R/dplyr transcriptions (< 1e-13); permutation p-values match a literal port of the R loop. `tests/test_phylo_delta_analysis.py` (10 tests) added; full suite 92 tests OK. Full run: 11 min (2,160 slices).
+- **Open**: interim run on 30 of the planned 50 seeds; no BH-consistent LIPA species; interpretation, manuscript and reviewer-response text (R4.9, R5.5) not updated. See [phylogenetic error structure](experiments/phylogenetic-error-structure.md).
+
 ## 2026-12-09 — Manuscript `\LLM{}` markers for pending updates
 
 - **Update (manuscript)**: markers placed at the cutoff counts (Methods), the not-yet-described component ablation and grouped-fold evaluation (Methods and Validation), the historical ablation numbers and aggregation (Results and Discussion, including 4.511), the historical ranking sentence (Discussion) and the abstract. Existing markers kept (seed count, location-missingness and altitude appendices, benchmark-results block). No numbers or claims changed.
@@ -259,3 +310,23 @@
 - **Update**: `--use_env_features` now also adds the species-level environmental summaries to MICE and MissForest; trait-only baselines ignore env/phylo flags and no longer receive `_env`/`_phylo` directory suffixes. See [ML baselines](updates/ml-baselines.md).
 - **Update**: With `--use_env_features`/`--use_phylo_features`, trait-only baselines (mean, median, phylogenetic k-NN, Rphylopars) are now skipped instead of run, so no output suggests env/phylo inputs they cannot use.
 - **Update** (2026-11-26): Added an *Experiment status* cell to `notebooks/01_benchmark_analysis.ipynb` (seed × job completion grid read from `benchmark_results/`, matplotlib). Validated on the synthetic test fixture (`tests/test_analysis_utils.py`, now writing a `manifest.json`) and on the real directory, which currently shows 0/500 jobs complete (seeds 42–46 hold only tree mappings).
+
+## 2026-12-09 — Update: loader.py hash in the v2 manifest refreshed to resume seeds 64–91
+
+- `loader.py` gained `data.tree_newick` (needed by the clade split); the random split is unaffected (extra attribute only), so seeds 42–63 are treated as equivalent to new runs.
+- `benchmark_results_gnn_v2/manifest.json`: only `code_sha256.loader.py` updated (authorised by the user); original kept as `manifest.pre-loader-update.json`.
+- Seeds 64–91 relaunched in the same folder, 2 seed suites in parallel on GPU 1 (3 risked the OOM seen on 2026-11-30 during Integrated Gradients; `benchmark_results_gnn_v2/launch_p2.sh`, screen `bench50_gpu1_p2`, log `benchmark_results_gnn_v2_seeds64-91.log`). Seed 64 restarted from its partial baselines.
+
+## 2026-12-09 — Update: reviewer responses merged with the Notion page
+
+- `docs/updates/reviewer-responses.md`: merged with the Notion page "Reviewer FernStuff" (read 2026-12-09, page last edited 2026-12-08). Answers rewritten by others in Notion were kept as in Notion; the rest keep the local text. R3.4 and R4.3 changed on both sides: Notion text followed by the local text, marked "(MERGE NEEDED)".
+- Colours: green for answers no longer pending, yellow with a "(Pending)" prefix for the others, following the audit of 2026-12-09 (finished artifacts vs missing analyses). Notion green marks were taken as addressed.
+- Notion was not modified. No code, data or results changed; tests not run.
+
+## 2026-12-09 — Notebook benchmark inputs
+
+- **Update**: Notebook 02 pools current GNN original-scale predictions with the evaluation cutoff; notebook 03 XAI reads current per-seed attributions without stale caches; notebook 04 requires benchmark-specific external summaries. The grouped-split notebook already uses the canonical random benchmark.
+- **Open**: Lambda, quantile and LIPA summaries must be regenerated for the current benchmark before notebook 04 can produce current figures; no new findings are claimed.
+- **Validation**: 82 unit tests passed in `r-baselines`; notebook 02 loading and metric cells and notebook 03 XAI attribution loading/inventory were checked on available current runs. Full notebooks and externally generated notebook 04 summaries were not run.
+
+- 2026-12-10 — Update: extracted the historical Table 1 to `Paper/performance_traits.tex` and added the notebook export in manuscript order; the historical values remain unchanged until the export is run on benchmark results. Validation: synthetic export and unit suite (see task report).

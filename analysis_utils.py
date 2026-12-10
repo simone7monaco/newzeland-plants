@@ -35,6 +35,7 @@ from scipy import stats
 PROJECT_ROOT = Path(__file__).resolve().parent
 DEFAULT_RESULTS_DIR = PROJECT_ROOT / "benchmark_results_gnn_v2"
 DEFAULT_TRAITS_FILE = PROJECT_ROOT / "data" / "Ferns" / "FernTraits.xlsx"
+PAPER_ROOT = PROJECT_ROOT / "Paper"
 
 
 def find_project_root(start: Path | None = None) -> Path:
@@ -61,6 +62,11 @@ TRAIT_LABELS = {
     "SterileFrond": "Sterile frond length",
     "Spore": "Spore size",
 }
+
+# Table 1 uses the manuscript's historical presentation order.
+MANUSCRIPT_TRAIT_ORDER = ("Alt", "Ferstipe", "FertileFrond", "Spore", "SterileFrond", "SterileStipe")
+MANUSCRIPT_BOUND_ORDER = ("max", "min")
+MANUSCRIPT_MODEL_ORDER = ("training_mean", "training_median", "phylo_nn", "phylo_knn", "mice", "rphylopars_bm", "missforest", "random_forest", "xgboost", "mlp", "gnn")
 
 BOUND_ORDER = ("min", "max")
 BOUND_LABELS = {"min": "Minimum value", "max": "Maximum value"}
@@ -102,6 +108,18 @@ def configuration_from_inputs(use_env: bool, use_phylo: bool) -> str:
 def contrast_label(reference: str, treatment: str, short: bool = True) -> str:
     labels = CONFIGURATION_SHORT_LABELS if short else CONFIGURATION_LABELS
     return f"{labels[reference]} → {labels[treatment]}"
+
+
+# (reference, treatment) contrasts of the GNN error-delta analyses (Pagel's lambda,
+# trait quantiles, LIPA; phylo_delta_analysis.py), in display order.
+CONFIGURATION_CONTRASTS = (
+    ("baseline", "environment"),
+    ("baseline", "phylogeny"),
+    ("environment", "phylogeny"),
+    ("phylogeny", "full"),
+    ("environment", "full"),
+    ("baseline", "full"),
+)
 
 
 _MONTHS = ("January", "February", "March", "April", "May", "June", "July",

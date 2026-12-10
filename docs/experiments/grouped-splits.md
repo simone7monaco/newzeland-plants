@@ -32,3 +32,5 @@ sources:
 ## Analysis
 
 `notebooks/03_appendix_grouped_splits.ipynb` applies the [evaluation cutoff](analysis-conventions.md) (35 of 118,692 evaluated cells capped, seeds 42–59, three strategies), reports the standard and robust altitude scale, and loads complete seeds common to all three strategies and shows fold structure (species and genera per fold, share of test species with a congener in training), NRMSE-IQR and original-unit errors per output, paired differences with species-level bootstrap intervals (seeds averaged so they are not treated as extra species; uncorrected for multiplicity), fold heterogeneity and observed-versus-predicted plots. Interpretation is left to the manuscript.
+
+**Clade hidden (2026-12-10):** the notebook shows only `random` and `genus`. Clade runs remain on disk and can be shown again with `SHOW_CLADE = True` in the setup cell.

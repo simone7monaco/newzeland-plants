@@ -25,6 +25,7 @@ dependencies = [
     "ipywidgets>=8.1.9",
     "ipython>=9.17.1",
     "statsmodels>=0.15.0",
+    "tabulate>=0.10.0",
 ]
 
 [dependency-groups]
