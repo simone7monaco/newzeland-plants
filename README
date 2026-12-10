@@ -10,15 +10,17 @@ The model represents species, traits and environmental information in a graph, a
 
 ## Installation
 
-The project requires Python 3.12, `uv`, R 4.5.3 and `micromamba` for the R baseline environment. Python packages are declared in `pyproject.toml` and locked in `uv.lock`; the `data` and `baselines` dependency groups separate dataset/phylogeny support from the Python baseline implementations. PyTorch and the PyTorch Geometric extensions are configured for CUDA 13.0. Adjust the PyTorch indexes and packages for a different accelerator or CPU-only installation before synchronizing the environment.
+The project requires Python 3.12 or 3.13 (the repository pins 3.13 in `.python-version`; 3.14 is unsupported because `gensim` 4.4.0, a dependency of `node2vec`, ships no 3.14 wheel and fails to compile), `uv`, R 4.5.3 and `micromamba` for the R baseline environment. Python packages are declared in `pyproject.toml` and locked in `uv.lock`; the `data` and `baselines` dependency groups separate dataset/phylogeny support from the Python baseline implementations. PyTorch and the PyTorch Geometric extensions are configured for CUDA 13.0. Adjust the PyTorch indexes and packages for a different accelerator or CPU-only installation before synchronizing the environment.
 
 From the repository root, install the locked Python environment:
 
 ```bash
-uv sync --frozen
+RPY2_CFFI_MODE=ABI uv sync --frozen
 ```
 
-The `data` and `baselines` groups are installed by default. To create a smaller environment for training without the Python baseline implementations, use `uv sync --frozen --no-default-groups --group data`.
+`RPY2_CFFI_MODE=ABI` is required when `uv sync` runs outside the R environment (a fresh machine has no `R` in `PATH`): without it, building `rpy2-rinterface` fails with "Unable to determine R home". ABI mode is the one used at run time (see below), so nothing is lost. Alternatively, run the sync after creating the R environment, e.g. `micromamba run -n r-baselines uv sync --frozen`.
+
+The `data` and `baselines` groups are installed by default. To create a smaller environment for training without the Python baseline implementations, use `RPY2_CFFI_MODE=ABI uv sync --frozen --no-default-groups --group data`.
 
 Create the R environment used by the statistical baselines:
 

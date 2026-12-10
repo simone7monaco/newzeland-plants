@@ -1,5 +1,15 @@
 # Documentation update log
 
+## 2026-12-10 — Fresh-environment `uv sync` failure (gensim on Python 3.14)
+
+- **Fix (environment)**: the fresh machine's `uv` picked managed CPython 3.14.5 (`requires-python = ">=3.12"`), for which `gensim` 4.4.0 (via `node2vec`) has no wheel in `uv.lock` (only cp312/cp313) and its C extension fails to build. Added `.python-version` (`3.13`, the interpreter of the existing `.venv`); README states the supported versions. `pyproject.toml` and `uv.lock` unchanged.
+- **Validation**: lock inspected for gensim wheels; the sync itself was not rerun on a clean machine.
+
+## 2026-12-10 — Fresh-environment `uv sync` failure (rpy2-rinterface)
+
+- **Fix (README)**: `uv sync --frozen` failed on a machine without R in `PATH` (`rpy2-rinterface` 3.6.7 builds in API mode and needs `R RHOME`). The install commands now set `RPY2_CFFI_MODE=ABI` (the mode `environment.yml` already uses at run time); the alternative is to run the sync inside the `r-baselines` environment. No code or lock change.
+- **Validation**: only `rpy2-rinterface==3.6.7` was installed with `RPY2_CFFI_MODE=ABI` and no R on `PATH` into a scratch venv: it built. The full `uv sync --frozen` (torch/CUDA wheels) and the test suite were not run on a clean machine.
+
 ## 2026-12-10 — Benchmark execution order and manifest refresh for seeds 92–141
 
 - **Update (code)**: `run_benchmark.run_seed` now runs, for each input configuration in `FEATURE_COMBINATIONS` order (env+phylo, env only, phylo only, no features), the GNN first and then that configuration's baselines. The GNN and baseline blocks are factored into `run_gnn_job` and `run_baseline_jobs`. Which models run in which block is unchanged (covariate baselines for the three configurations with features; deterministic and non-covariate baselines only in the no-features block), so the deterministic baselines now come last. Outputs and aggregation are unchanged.
