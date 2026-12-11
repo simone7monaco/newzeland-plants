@@ -38,6 +38,7 @@ DETERMINISTIC_BASELINES = (
 STOCHASTIC_BASELINES = ("mice", "random_forest", "xgboost", "mlp")
 BASELINES = DETERMINISTIC_BASELINES + STOCHASTIC_BASELINES
 COVARIATE_BASELINES = STOCHASTIC_BASELINES
+ALL_MODELS = ('gnn',) + BASELINES
 LONG_RESULT_FILE = "predictions_long_all.parquet"
 TREE_COVERAGE_FILE = "ftol_mapping.csv"
 R_LIBRARY = Path(".local/r-library")
@@ -160,6 +161,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("n_seeds", type=int, help="Number of consecutive seeds to run now; earlier seeds in the output directory stay and are aggregated with the new ones")
     parser.add_argument("--start-seed", type=int, default=42, help="First seed (default: 42)")
     parser.add_argument("--parallel-seeds", type=int, default=1, help="Number of complete seed suites to run concurrently (default: 1)")
+    parser.add_argument('--models', default=','.join(ALL_MODELS), help='Comma-separated models to run: gnn and/or ' + ', '.join(BASELINES) + ' (default: all)')
     parser.add_argument("--occlusion-protocol", choices=("paired", "individual"), default="paired", help="Shared target masking protocol for all models")
     parser.add_argument("--include-unobserved-species", action="store_true", help="Retain species without observed target traits")
     parser.add_argument(
@@ -176,6 +178,14 @@ def parse_args() -> argparse.Namespace:
         help="Terminal logging verbosity (default: INFO)",
     )
     return parser.parse_args()
+
+
+def selected_models(value: str) -> tuple[str, ...]:
+    names = [name.strip().lower() for name in value.split(',')]
+    unknown = set(names) - set(ALL_MODELS)
+    if unknown or len(names) != len(set(names)):
+        raise ValueError(f'Invalid or repeated model names: {value!r}; choose from {ALL_MODELS}')
+    return tuple(name for name in ALL_MODELS if name in names)
 
 
 def configure_logging(level: str) -> None:
@@ -323,7 +333,10 @@ def run_gnn_job(seed: int, args: argparse.Namespace, shared_args: list[str], see
 def run_baseline_jobs(seed: int, args: argparse.Namespace, shared_args: list[str], baseline_dir: Path,
                       use_env: bool, use_phylo: bool, combination_name: str) -> None:
     """Run (or reuse) the baselines of one feature combination of one seed and validate their outputs."""
-    models = BASELINES if not (use_env or use_phylo) else COVARIATE_BASELINES
+    available = BASELINES if not (use_env or use_phylo) else COVARIATE_BASELINES
+    models = tuple(model for model in available if model in getattr(args, '_models', ALL_MODELS))
+    if not models:
+        return
     baseline_results = find_baseline_results(
         baseline_dir, models, args.result_file, use_env, use_phylo,
     )
@@ -370,10 +383,14 @@ def run_seed(seed: int, args: argparse.Namespace, shared_args: list[str], progre
             progress.update()
 
     for use_env, use_phylo, combination_name in FEATURE_COMBINATIONS:
-        run_gnn_job(seed, args, shared_args, seed_dir, use_env, use_phylo, combination_name)
-        update_progress(f"seed={seed} GNN {combination_name} complete")
-        run_baseline_jobs(seed, args, shared_args, baseline_dir, use_env, use_phylo, combination_name)
-        update_progress(f"seed={seed} baselines {combination_name} complete")
+        selected = getattr(args, '_models', ALL_MODELS)
+        if 'gnn' in selected:
+            run_gnn_job(seed, args, shared_args, seed_dir, use_env, use_phylo, combination_name)
+            update_progress(f"seed={seed} GNN {combination_name} complete")
+        available = BASELINES if not (use_env or use_phylo) else COVARIATE_BASELINES
+        if any(model in selected for model in available):
+            run_baseline_jobs(seed, args, shared_args, baseline_dir, use_env, use_phylo, combination_name)
+            update_progress(f"seed={seed} baselines {combination_name} complete")
 
 
 def main() -> None:
@@ -383,6 +400,10 @@ def main() -> None:
         raise SystemExit("n_seeds must be at least 1")
     if args.parallel_seeds < 1:
         raise SystemExit("--parallel-seeds must be at least 1")
+    try:
+        args._models = selected_models(args.models)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
     output_dir = args.output_dir.resolve()
     runs_dir = output_dir / "runs"
@@ -418,7 +439,10 @@ def main() -> None:
         raise SystemExit('Existing benchmark runs have no dataset fingerprints; choose a fresh output directory.')
     dataset_marker.write_text(fingerprints)
     args._runs_dir = runs_dir
-    total_jobs = args.n_seeds * (2 * len(FEATURE_COMBINATIONS))
+    total_jobs = args.n_seeds * sum(
+        int('gnn' in args._models) + int(any(m in args._models for m in (BASELINES if not (env or phylo) else COVARIATE_BASELINES)))
+        for env, phylo, _ in FEATURE_COMBINATIONS
+    )
     LOGGER.info(
         "Benchmark started: %d seeds, %d jobs, up to %d seeds in parallel, output=%s",
         args.n_seeds, total_jobs, args.parallel_seeds, output_dir,
@@ -430,6 +454,10 @@ def main() -> None:
             futures = {executor.submit(run_seed, seed, args, shared_args, progress, progress_lock): seed for seed in seeds}
             for future in as_completed(futures):
                 future.result()
+
+    if args._models != ALL_MODELS:
+        LOGGER.info('Selected model jobs completed; existing aggregate outputs were not rewritten.')
+        return
 
     # Result files to collect: include both min and max by default plus any explicit result-file
     default_result_files = ["predictions_min_all.parquet", "predictions_max_all.parquet", LONG_RESULT_FILE]

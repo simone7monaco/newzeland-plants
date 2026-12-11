@@ -15,6 +15,16 @@ sources:
 
 # Non-graph machine-learning baselines
 
+The benchmark runner can schedule selected baseline names with `--models`; see [benchmark protocol](../experiments/benchmark-protocol.md). The fixed-hyperparameter file remains automatically selected from the benchmark output directory.
+
+Training mean and median runs for seeds 107–141 are copies of seeds 57–91, with original fold assignments; see [benchmark protocol](../experiments/benchmark-protocol.md) before comparing them to other models.
+
+**Seed variability diagnostic (2026-12-11).** On seeds 42–91, the median across 12 trait/bound combinations of the coefficient of variation of per-seed MAE was 0.44% for training median, 0.57% for training mean, 1.99–2.31% for random forest configurations and 2.25–2.58% for XGBoost configurations; MICE was 4.90–5.26%. Predictions were restricted using `baseline_comparison_cells` and tree coverage, in original scale without an evaluation cutoff. These descriptive results do not make copied predictions valid for matched-fold comparisons or constitute 50 new independent runs.
+
+For the MICE-only copies into seeds 92–141 and their fold mismatch, see the warning in [benchmark protocol](../experiments/benchmark-protocol.md). These are historical outputs, not new MICE runs.
+
+The incomplete `env_phylo` copies were subsequently replaced, with their earlier partial contents backed up; the seed 106 `env` directory remains incomplete.
+
 ## Problem
 
 Reviewers 2 (comment 2) and 4 (comment 7) asked whether the gains of PhyEnv-NN come from graph message passing or from the extra information it receives. The existing baselines (training mean/median, phylogenetic k-NN, MICE, Rphylopars) do not include a conventional ML predictor with matching inputs.

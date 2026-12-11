@@ -7,6 +7,7 @@ status: implemented
 generated: {by: claude/opus-5.5}
 sources:
   - {resource: ../../analysis_utils.py, title: Shared analysis utilities}
+  - {resource: ../../notebooks/01_benchmark_analysis.ipynb, title: Benchmark analysis notebook}
   - {resource: ../../tester.py, title: long_predictions_frame (GNN and baseline export)}
   - {resource: ../../r_baselines_fit.py, title: Baseline exports}
   - {resource: ../../loader.py, title: PlantDataset.tree_coverage}
@@ -49,7 +50,7 @@ Baseline directory names written by `r_baselines_fit.model_dir_suffix` are parse
 
 ## Metrics
 
-`01_benchmark_analysis.ipynb` opens with an **Experiment status** cell (read-only, matplotlib): a seed × job grid (baselines per input combination and the four GNN configurations) coloured complete/partial/missing, with completed-seed counts per job. The seeds are the `runs/seed_*` directories present (`benchmark_seeds`); the jobs come from `manifest.json` and `run_benchmark.py` (`BASELINES`, `COVARIATE_BASELINES`, `find_baseline_results`); a job is complete when its merged `result_file` exists.
+`01_benchmark_analysis.ipynb` opens with an **Experiment status** cell (read-only, matplotlib): a seed × job grid (baselines per input combination and the four GNN configurations) coloured complete/partial/missing, with completed-seed counts per job. The seeds are the `runs/seed_*` directories present (`benchmark_seeds`); `DISPLAY_SEED_RANGE` in the status cell optionally filters the left-hand grid to an inclusive `(minimum, maximum)` seed range (`None` shows all seeds). The right-hand bars always count completed seeds across the full set. The jobs come from `manifest.json` and `run_benchmark.py` (`BASELINES`, `COVARIATE_BASELINES`, `find_baseline_results`); a job is complete when its merged `result_file` exists.
 
 `global_metrics` pools the evaluated cells of the five folds within each seed; `cohort_scales` provides IQR and range per output from all observed cohort values; `summarize_seeds` reports mean and SD across seeds and raises if the number of scored cells changes across seeds. `comparison_table` and `label_output_columns` produce tables in canonical row and column order. See [metrics and aggregation](metrics-and-aggregation.md).
 

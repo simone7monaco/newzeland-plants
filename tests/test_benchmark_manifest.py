@@ -56,6 +56,24 @@ class SeedCompletenessTests(unittest.TestCase):
 
 
 class ExecutionOrderTests(unittest.TestCase):
+    def test_selected_model_scheduling(self):
+        import argparse, threading
+        calls = []
+        class Progress:
+            def set_postfix_str(self, *a, **k): pass
+            def update(self, *a, **k): pass
+        with unittest.mock.patch.object(rb, 'run_gnn_job', side_effect=lambda *a: calls.append(('gnn', a[-1]))), \
+             unittest.mock.patch.object(rb, 'run_baseline_jobs', side_effect=lambda *a: calls.append(('baseline', a[-1]))):
+            args = argparse.Namespace(_runs_dir=Path('unused'), _models=rb.selected_models('training_mean'))
+            rb.run_seed(42, args, [], Progress(), threading.Lock())
+            self.assertEqual(calls, [('baseline', 'no_env_no_phylo')])
+            calls.clear()
+            args._models = rb.selected_models('gnn,random_forest')
+            rb.run_seed(42, args, [], Progress(), threading.Lock())
+            self.assertEqual(len(calls), 8)
+        with self.assertRaises(ValueError):
+            rb.selected_models('gnn,unknown')
+
     def test_each_configuration_runs_gnn_before_its_baselines_env_phylo_first(self):
         import argparse
         from pathlib import Path as _Path

@@ -122,6 +122,18 @@ class BenchmarkPipelineTests(unittest.TestCase):
             self.assertEqual(set(rf.configuration_id), {'baseline', 'environment', 'phylogeny', 'full'})
             self.assertEqual(len(metrics.loc[metrics.model.str.startswith('TRAINING_MEAN_')]), 20)
 
+            aggregate = root / 'env_phylo' / benchmark.LONG_RESULT_FILE
+            before = aggregate.read_bytes()
+            with patch('sys.argv', ['run_benchmark.py', '1', '--start-seed', '43',
+                                    '--models', 'random_forest', '--output-dir', tmp]), \
+                    patch.object(benchmark, 'run', fake_run), patch.object(benchmark, 'log_bounds_order'), \
+                    patch.object(benchmark, 'r_package_versions', return_value={'R': '4.5.3'}):
+                benchmark.main()
+            self.assertEqual(len(commands), 12)
+            self.assertEqual(aggregate.read_bytes(), before)
+            self.assertFalse((root / 'runs/seed_43/gnn').exists())
+            self.assertTrue(all('r_baselines_fit.py' in command for command in commands[-4:]))
+
 
     def test_normalized_long_predictions_are_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:

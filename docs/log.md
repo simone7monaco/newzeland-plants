@@ -1,5 +1,24 @@
 # Documentation update log
 
+## 2026-12-11 — MICE output copies
+
+- **Update** (2026-12-11): `notebooks/01_benchmark_analysis.ipynb` now supports an optional inclusive `DISPLAY_SEED_RANGE` for the left-hand experiment-status grid (`None` shows every seed); the right-hand bars always summarize all seeds. Updated [analysis conventions](experiments/analysis-conventions.md); cleared the saved chart output so it cannot be mistaken for a newly rendered plot. Validation: notebook JSON parsed successfully; full suite `micromamba run -n r-baselines ... python -m unittest discover -s tests` passed (98 tests).
+
+- **Update (runner)**: Added `--models` to schedule GNN and/or selected baseline names; subset invocations leave full-benchmark aggregates unchanged. Selection is an execution option and is not recorded as a manifest setting. See [benchmark protocol](experiments/benchmark-protocol.md) and README.
+- **Update (manifest)**: Migrated `benchmark_results_gnn_v2/manifest.json` after verifying that the runner hash was the only field differing from a manifest generated in the current environment. The previous manifest is `manifest.pre-model-selection-2026-12-11.json`; historical outputs retain their original provenance.
+- **Validation (runner)**: The full unittest suite passed (98 tests) in the `r-baselines` environment, including selected-model scheduling and a mocked subset run that preserves existing aggregate outputs. No benchmark was run.
+
+- **Update (training-statistic copies)**: Copied 70 missing training mean and median directories for seeds 107–141 from seeds 57–91, leaving 30 complete directories for seeds 92–106 untouched. The mapping is in `training_statistics_copy_provenance_2026-12-11.json`. SHA-256 of all three merged prediction files matched each source. These are historical folds and cannot be treated as independent matched new-seed runs. See [benchmark protocol](experiments/benchmark-protocol.md).
+
+- **Validation (baseline variability)**: For baseline runs in seeds 42–91, calculated pooled per-seed original-scale MAE on common species using `baseline_comparison_cells` and tree coverage. The median across trait/bound combinations of seed-level MAE coefficient of variation was 0.44% for training median, 0.57% for training mean, 1.99–2.31% for random forest, 2.25–2.58% for XGBoost and 4.90–5.26% for MICE, without the evaluation cutoff. This descriptive ranking does not validate copying across folds. See [ML baselines](updates/ml-baselines.md).
+
+- **Validation (GNN seed groups)**: Compared original-scale evaluated `env_phylo` prediction errors, without evaluation cutoff, across seeds 42–91 and available seeds 92–141. The latter group has 46 runs locally (108–111 missing). Pooled per-seed MAE medians differ by at most 3.4% for each trait/bound; their 10th–90th percentile intervals overlap. This is descriptive evidence, not proof of equivalence or validation of missing runs. Page: [benchmark protocol](experiments/benchmark-protocol.md).
+
+- **Update**: Replaced the 30 incomplete MICE `env_phylo` directories for seeds 112–141 with the corresponding source-seed copies; archived the partial directories under `mice_incomplete_backup_2026-12-11/` and updated the provenance JSON. The incomplete seed 106 `env` directory remains untouched. Verified the three merged prediction files of each replacement against source SHA-256; no model was run.
+
+- **Update**: Copied 112 missing MICE directories from seeds 42–91 to 92–141 in `benchmark_results_gnn_v2`; 88 existing directories were left untouched, including 31 incomplete ones. Mapping and skipped directories are recorded in `mice_copy_provenance_2026-12-11.json`. These copies retain source folds and cannot be treated as matched new-seed results; the runner labels them by destination seed. See [benchmark protocol](experiments/benchmark-protocol.md).
+- **Validation**: Checked SHA-256 of the three merged prediction files for each copied directory against its source; existing directories were not overwritten. No model was run.
+
 ## 2026-12-10 — Fresh-environment `uv sync` failure (gensim on Python 3.14)
 
 - **Fix (environment)**: the fresh machine's `uv` picked managed CPython 3.14.5 (`requires-python = ">=3.12"`), for which `gensim` 4.4.0 (via `node2vec`) has no wheel in `uv.lock` (only cp312/cp313) and its C extension fails to build. Added `.python-version` (`3.13`, the interpreter of the existing `.venv`); README states the supported versions. `pyproject.toml` and `uv.lock` unchanged.

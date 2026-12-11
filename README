@@ -84,6 +84,8 @@ If `<output-dir>/hyperparameters.yaml` exists, the runner passes its `models` ma
 
 The full run computes model explanations (XAI) for GNN configurations and can require substantial runtime and storage. Use a new or matching output directory when starting a benchmark: the runner records a manifest of the configuration (no seeds: protocol, code and data hashes, fixed hyperparameters, package versions) and checks that settings and input fingerprints remain consistent on resume. Any invocation with the same configuration may add seeds to the same directory; root-level aggregated outputs and the notebooks cover every complete seed in the directory, and seeds that are still incomplete are left out with a warning. Additional options include `--split-strategy`, `--occlusion-protocol`, `--include-unobserved-species`, `--result-file` and `--log-level`; see `uv run --frozen python run_benchmark.py --help` for details.
 
+Use `--models gnn` for GNN only, or `--models random_forest,xgboost,mlp` for selected baselines (any names from the benchmark model list are accepted). Selected models run in their supported feature configurations and existing results are reused. Partial-model invocations do not rewrite root-level aggregates; run again with all models to refresh those after full suites are complete. The model selection is an execution choice, not a manifest setting. Never run two processes on the same seed and model directories.
+
 ## Baseline models only
 
 Run `r_baselines_fit.py` directly to fit selected baselines without training the GNN. For example, fit only the training-mean baseline on fold 0 with seed 42:
